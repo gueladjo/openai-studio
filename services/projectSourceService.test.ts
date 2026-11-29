@@ -7,6 +7,7 @@ import {
   classifyProjectSourceError,
   createEmptyProjectRemoteState,
   fingerprintApiKey,
+  getAutoIndexableProjectSources,
   getProjectSourceAvailability,
   resolveProjectContext,
 } from './projectSourceService';
@@ -902,7 +903,76 @@ describe('project source service', () => {
     expect(persistedIngestState.indexes[project.id].vectorStoreId).toBeUndefined();
     expect(persistedIngestState.indexes[project.id].files[source.id]).toMatchObject({
       status: 'failed',
-      openaiFileId: 'file-new'
+      openaiFileId: 'file-new',
+      lastErrorKind: 'retryable'
     });
+  });
+
+  it('persists retryable vs terminal lastErrorKind and selects only retryable or unindexed sources for auto-indexing', async () => {
+    const transientSource: ProjectSource = { ...source, id: 'source-transient', name: 'transient.txt' };
+    const terminalSource: ProjectSource = { ...source, id: 'source-terminal', name: 'bad.txt' };
+    const unindexedSource: ProjectSource = { ...source, id: 'source-unindexed', name: 'new.txt' };
+    const readySource: ProjectSource = { ...source, id: 'source-ready', name: 'ready.txt' };
+    const directSource: ProjectSource = {
+      ...source,
+      id: 'source-direct',
+      name: 'photo.png',
+      mimeType: 'image/png',
+      capability: 'direct_attachment'
+    };
+    const multiProject = projectFixture({
+      sources: [transientSource, terminalSource, unindexedSource, readySource, directSource]
+    });
+
+    const client = createClient();
+    client.files.create.mockRejectedValueOnce({ status: 503, message: 'Temporary outage.' });
+    const service = new ProjectSourceService('key', client as never);
+    let state = createEmptyProjectRemoteState();
+
+    await expect(service.ingestSource({
+      project: multiProject,
+      source: transientSource,
+      blob: new Blob(['transient']),
+      state,
+      apiKeyFingerprint: fingerprint,
+      persist: async next => { state = next; }
+    })).rejects.toMatchObject({ kind: 'retryable' });
+    expect(state.indexes[multiProject.id].files[transientSource.id]).toMatchObject({
+      status: 'failed',
+      lastError: 'Temporary outage.',
+      lastErrorKind: 'retryable'
+    });
+
+    client.vectorStores.files.createAndPoll.mockResolvedValueOnce({
+      status: 'failed',
+      usage_bytes: 0,
+      last_error: { code: 'unsupported_file', message: 'Unsupported format.' }
+    });
+    await expect(service.ingestSource({
+      project: multiProject,
+      source: terminalSource,
+      blob: new Blob(['bad']),
+      state,
+      apiKeyFingerprint: fingerprint,
+      persist: async next => { state = next; }
+    })).rejects.toMatchObject({ kind: 'unsupported_format' });
+    expect(state.indexes[multiProject.id].files[terminalSource.id]).toMatchObject({
+      status: 'failed',
+      lastError: 'Unsupported format.',
+      lastErrorKind: 'unsupported_format'
+    });
+
+    state.indexes[multiProject.id].files[readySource.id] = {
+      projectSourceId: readySource.id,
+      openaiFileId: 'file-ready',
+      status: 'ready'
+    };
+
+    expect(
+      getAutoIndexableProjectSources(multiProject, state, fingerprint).map(item => item.id)
+    ).toEqual([transientSource.id, unindexedSource.id]);
+
+    // A mismatched API key fingerprint never auto-indexes into another key's index.
+    expect(getAutoIndexableProjectSources(multiProject, state, 'c'.repeat(64))).toEqual([]);
   });
 });

@@ -29,7 +29,14 @@ import {
   type SystemInstruction
 } from './types';
 
-import { parseStoredSessions } from './services/workspaceSchema';
+import {
+  MAX_OUTPUT_MESSAGES_PER_MESSAGE,
+  parseStoredSessions
+} from './services/workspaceSchema';
+import {
+  ProjectSourceServiceError,
+  fingerprintApiKey
+} from './services/projectSourceService';
 
 interface CapturedChatAreaProps {
   session: Session | null;
@@ -2412,12 +2419,12 @@ describe('App workspace and request lifecycle', () => {
     expect(getProjectHomeProps().error).toContain('Disk full before commit.');
   });
 
-  it('reconciles UI state and clears the recovery archive when project deletion fails only on the second manifest publish', async () => {
+  it('reconciles UI state, clears the recovery archive, and retries the second manifest publish until both slots reflect project deletion', async () => {
     const project = projectFixture({ id: 'project-partial', name: 'Partial Delete' });
     mocks.loadedProjects = [project];
     mocks.loadedSessions = [
-      { ...createSession('session-project', 'Project Chat'), projectId: project.id },
-      createSession('session-standalone', 'Standalone Chat')
+      createSession('session-standalone', 'Standalone Chat'),
+      { ...createSession('session-project', 'Project Chat'), projectId: project.id }
     ];
 
     await renderApp();
@@ -2428,9 +2435,17 @@ describe('App workspace and request lifecycle', () => {
       getSidebarProps().onSelectProject(project.id);
     });
     await flushMicrotasks();
-    mocks.writeWorkspaceState.mockRejectedValueOnce(
-      new mocks.PartialWorkspacePublishError(9, new Error('Second slot write failed.'))
-    );
+    mocks.writeWorkspaceState.mockClear();
+    mocks.writeWorkspaceState
+      .mockImplementationOnce(async () => {
+        mocks.currentRevision = 9;
+        throw new mocks.PartialWorkspacePublishError(9, new Error('Second slot write failed.'));
+      })
+      .mockRejectedValueOnce(new Error('Second slot still unavailable.'))
+      .mockImplementationOnce(async () => {
+        mocks.currentRevision = 10;
+        return 10;
+      });
 
     await act(async () => {
       getProjectHomeProps().onDeleteProject();
@@ -2442,11 +2457,37 @@ describe('App workspace and request lifecycle', () => {
     expect(mocks.coordinator.publishUpdate).toHaveBeenCalledWith(9);
     expect(getSidebarProps().projects).toEqual([]);
     expect(getSidebarProps().sessions.some(session => session.projectId === project.id)).toBe(false);
+
+    // First queued retry fails -> surfaces global save-failure alert with Retry now.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await flushMicrotasks();
+    expect(mocks.writeWorkspaceState).toHaveBeenCalledTimes(2);
+    expect(mocks.writeWorkspaceState).toHaveBeenLastCalledWith(expect.anything(), {});
+    expect(container.textContent).toContain('Second slot still unavailable.');
+
+    // Automatic retry succeeds -> republishes rev 10 to overwrite the fallback slot and clears banner.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+    });
+    await flushMicrotasks();
+    expect(mocks.writeWorkspaceState).toHaveBeenCalledTimes(3);
+    expect(mocks.writeWorkspaceState).toHaveBeenLastCalledWith(expect.anything(), {});
+    expect(mocks.coordinator.publishUpdate).toHaveBeenCalledWith(10);
+    expect(container.textContent).not.toContain('Workspace changes are not saved:');
+
+    // Once synced, no further redundant retries run.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+    await flushMicrotasks();
+    expect(mocks.writeWorkspaceState).toHaveBeenCalledTimes(3);
   });
 
-  it('passes all workspace projects to reconcile and keeps failed reconciliation retryable on reopen', async () => {
-    const source: ProjectSource = {
-      id: 'source-unindexed',
+  it('passes all workspace projects to reconcile and retries persisted transient failures on reopen without retrying terminal failures', async () => {
+    const transientSource: ProjectSource = {
+      id: 'source-transient',
       name: 'notes.txt',
       mimeType: 'text/plain',
       byteSize: 5,
@@ -2454,34 +2495,114 @@ describe('App workspace and request lifecycle', () => {
       capability: 'file_search',
       addedAt: 1
     };
-    const project = projectFixture({ id: 'project-open', name: 'Open Project', sources: [source] });
+    const terminalSource: ProjectSource = {
+      id: 'source-terminal',
+      name: 'bad.txt',
+      mimeType: 'text/plain',
+      byteSize: 3,
+      localBlob: { sha256: 'd'.repeat(64), byteSize: 3, mimeType: 'text/plain' },
+      capability: 'file_search',
+      addedAt: 2
+    };
+    const project = projectFixture({
+      id: 'project-open',
+      name: 'Open Project',
+      sources: [transientSource, terminalSource]
+    });
     const otherProject = projectFixture({ id: 'project-other', name: 'Other Project' });
+    const keyFingerprint = fingerprintApiKey('workspace-key');
     mocks.loadedProjects = [project, otherProject];
     mocks.readLocalBlob.mockResolvedValue(new Blob(['notes'], { type: 'text/plain' }));
     mocks.projectSourceReconcile
       .mockRejectedValueOnce(new Error('Service unavailable.'))
       .mockImplementation(async (_projects: Project[], state: ProjectRemoteState) => state);
-    mocks.projectSourceIngest
-      .mockRejectedValueOnce(new Error('Transient upload failure.'))
-      .mockImplementation(async ({ state, source: uploaded }: { state: ProjectRemoteState; source: ProjectSource }) => ({
+
+    let transientAttempts = 0;
+    let terminalAttempts = 0;
+    mocks.projectSourceIngest.mockImplementation(async ({
+      state,
+      source: uploaded,
+      persist
+    }: {
+      state: ProjectRemoteState;
+      source: ProjectSource;
+      persist: (next: ProjectRemoteState) => Promise<void>;
+    }) => {
+      const existingIndex = state.indexes[project.id] || {
+        projectId: project.id,
+        apiKeyFingerprint: keyFingerprint,
+        vectorStoreId: 'vector-1',
+        status: 'ready' as const,
+        usageBytes: 5,
+        files: {}
+      };
+      if (uploaded.id === transientSource.id) {
+        transientAttempts += 1;
+        if (transientAttempts === 1) {
+          const failedState: ProjectRemoteState = {
+            ...state,
+            indexes: {
+              ...state.indexes,
+              [project.id]: {
+                ...existingIndex,
+                files: {
+                  ...existingIndex.files,
+                  [uploaded.id]: {
+                    projectSourceId: uploaded.id,
+                    status: 'failed',
+                    lastError: 'Transient upload failure.',
+                    lastErrorKind: 'retryable'
+                  }
+                }
+              }
+            }
+          };
+          await persist(failedState);
+          throw new ProjectSourceServiceError('Transient upload failure.', 'retryable', 503);
+        }
+        const readyState: ProjectRemoteState = {
+          ...state,
+          indexes: {
+            ...state.indexes,
+            [project.id]: {
+              ...existingIndex,
+              files: {
+                ...existingIndex.files,
+                [uploaded.id]: {
+                  projectSourceId: uploaded.id,
+                  openaiFileId: 'file-1',
+                  status: 'ready'
+                }
+              }
+            }
+          }
+        };
+        await persist(readyState);
+        return readyState;
+      }
+
+      terminalAttempts += 1;
+      const terminalFailedState: ProjectRemoteState = {
         ...state,
         indexes: {
+          ...state.indexes,
           [project.id]: {
-            projectId: project.id,
-            apiKeyFingerprint: 'fp',
-            vectorStoreId: 'vector-1',
-            status: 'ready',
-            usageBytes: 5,
+            ...existingIndex,
             files: {
+              ...existingIndex.files,
               [uploaded.id]: {
                 projectSourceId: uploaded.id,
-                openaiFileId: 'file-1',
-                status: 'ready'
+                status: 'failed',
+                lastError: 'Unsupported format.',
+                lastErrorKind: 'unsupported_format'
               }
             }
           }
         }
-      }));
+      };
+      await persist(terminalFailedState);
+      throw new ProjectSourceServiceError('Unsupported format.', 'unsupported_format', 400);
+    });
 
     await renderApp();
     await finishInitialization();
@@ -2504,29 +2625,33 @@ describe('App workspace and request lifecycle', () => {
       ]
     );
 
-    // Switch away and reopen: reconcile runs again, then initial auto-index fails -> still retryable.
+    // Switch away and reopen: reconcile runs again; both sources run and persist
+    // failed records (one retryable, one terminal).
     await act(async () => {
       getSidebarProps().onSelectSession('session-a');
     });
     await act(async () => {
       getSidebarProps().onSelectProject(project.id);
     });
-    await flushMicrotasks(24);
+    await flushMicrotasks(36);
     expect(mocks.projectSourceReconcile).toHaveBeenCalledTimes(2);
-    expect(mocks.projectSourceIngest).toHaveBeenCalledTimes(1);
+    expect(transientAttempts).toBe(1);
+    expect(terminalAttempts).toBe(1);
 
-    // Switch away and reopen a third time: succeeds and caches dedupeKey.
+    // Switch away and reopen a third time: only the persisted retryable failure
+    // is retried (succeeding and caching dedupeKey); the terminal failure is skipped.
     await act(async () => {
       getSidebarProps().onSelectSession('session-a');
     });
     await act(async () => {
       getSidebarProps().onSelectProject(project.id);
     });
-    await flushMicrotasks(24);
+    await flushMicrotasks(36);
     expect(mocks.projectSourceReconcile).toHaveBeenCalledTimes(3);
-    expect(mocks.projectSourceIngest).toHaveBeenCalledTimes(2);
+    expect(transientAttempts).toBe(2);
+    expect(terminalAttempts).toBe(1);
 
-    // Fourth open: now completed, so dedupeKey prevents redundant reconciliation.
+    // Fourth open: no retryable failures remain, so dedupeKey prevents redundant reconciliation.
     await act(async () => {
       getSidebarProps().onSelectSession('session-a');
     });
@@ -2736,4 +2861,170 @@ describe('App workspace and request lifecycle', () => {
     expect(sidebarSessions.find(s => s.id === 'session-a')?.config.systemInstructionId).toBeUndefined();
     expect(sidebarSessions.find(s => s.id === 'session-b')?.config.systemInstructionId).toBeUndefined();
   });
+
+  it('keeps an interrupted stream savable when text arrives across more than 1,000 distinct output indices', async () => {
+    const response = createDeferred<GenerateResult>();
+    mocks.generateResponse.mockReturnValue(response.promise);
+
+    await renderApp();
+    await finishInitialization();
+    await drainInitialSaves();
+
+    await act(async () => {
+      await getChatAreaProps().onSendMessage('session-a', 'Many outputs.', []);
+    });
+    const options = getGenerateOptions();
+    await act(async () => {
+      for (let index = 0; index <= MAX_OUTPUT_MESSAGES_PER_MESSAGE; index += 1) {
+        options.onTextDelta?.(`chunk-${index};`, index, 'final_answer');
+      }
+      response.reject(new Error('Stream disconnected.'));
+    });
+    await flushMicrotasks(12);
+
+    const persistedSessions = getPersistedSessionWrites().at(-1);
+    expect(persistedSessions).toBeDefined();
+    expect(() => parseStoredSessions(persistedSessions)).not.toThrow();
+
+    const failedAssistant = persistedSessions
+      ?.find(session => session.id === 'session-a')
+      ?.messages.at(-1);
+    expect(failedAssistant).toMatchObject({
+      role: 'assistant',
+      status: 'error'
+    });
+    expect(failedAssistant?.outputMessages).toBeUndefined();
+    expect(failedAssistant?.content).toContain('chunk-0;');
+    expect(failedAssistant?.content).toContain(`chunk-${MAX_OUTPUT_MESSAGES_PER_MESSAGE};`);
+    expect(failedAssistant?.content).toContain('Error: Stream disconnected.');
+  });
+
+  it.each(['createWritable', 'write'] as const)(
+    'aborts the writable stream and skips close when manual export is cancelled during %s',
+    async cancelPhase => {
+      const originalShowSaveFilePicker = (window as typeof window & {
+        showSaveFilePicker?: unknown;
+      }).showSaveFilePicker;
+      const createWritableDeferred = createDeferred<{
+        write: ReturnType<typeof vi.fn>;
+        close: ReturnType<typeof vi.fn>;
+        abort: ReturnType<typeof vi.fn>;
+      }>();
+      const writeDeferred = createDeferred<void>();
+      const writable = {
+        write: vi.fn(() => writeDeferred.promise),
+        close: vi.fn(async () => undefined),
+        abort: vi.fn(async () => undefined)
+      };
+      const fileHandle = {
+        createWritable: vi.fn(() => (
+          cancelPhase === 'createWritable'
+            ? createWritableDeferred.promise
+            : Promise.resolve(writable)
+        ))
+      };
+      Object.defineProperty(window, 'showSaveFilePicker', {
+        configurable: true,
+        writable: true,
+        value: vi.fn(async () => fileHandle)
+      });
+
+      mocks.inspectWorkspaceArchive.mockResolvedValueOnce({
+        manifest: {
+          createdAt: 1,
+          backupId: 'backup-test'
+        },
+        preview: {
+          backupId: 'backup-test',
+          reason: 'manual',
+          appVersion: '1.2.0',
+          createdAt: 1,
+          workspaceRevision: 1,
+          counts: {
+            sessions: 1,
+            messages: 0,
+            attachments: 0,
+            generatedFiles: 0,
+            cachedGeneratedFiles: 0
+          },
+          uncachedGeneratedFileCount: 0,
+          archiveBytes: 10,
+          uncompressedBytes: 10,
+          sha256: '0'.repeat(64)
+        }
+      });
+
+      mocks.createWorkspaceArchive.mockImplementation(async (
+        _snapshot: unknown,
+        options?: { onProgress?: (progress: {
+          phase: 'preparing' | 'validating';
+          completedEntries: number;
+          totalEntries: number;
+          completedBytes: number;
+          totalBytes: number;
+        }) => void }
+      ) => {
+        options?.onProgress?.({
+          phase: 'preparing',
+          completedEntries: 1,
+          totalEntries: 1,
+          completedBytes: 10,
+          totalBytes: 10
+        });
+        return new Blob(['zip-bytes'], { type: 'application/zip' });
+      });
+
+      try {
+        await renderApp();
+        await finishInitialization();
+        await drainInitialSaves();
+
+        let exportPromise!: Promise<void>;
+        await act(async () => {
+          exportPromise = getSidebarProps().onExportData();
+        });
+        await flushMicrotasks(12);
+
+        if (cancelPhase === 'createWritable') {
+          expect(fileHandle.createWritable).toHaveBeenCalledTimes(1);
+          expect(writable.write).not.toHaveBeenCalled();
+        } else {
+          expect(writable.write).toHaveBeenCalledTimes(1);
+        }
+
+        const cancelButton = Array.from(container.querySelectorAll('button'))
+          .find(button => button.textContent?.trim() === 'Cancel');
+        expect(cancelButton).toBeDefined();
+        await act(async () => {
+          cancelButton?.click();
+        });
+
+        await act(async () => {
+          if (cancelPhase === 'createWritable') {
+            createWritableDeferred.resolve(writable);
+          } else {
+            writeDeferred.resolve();
+          }
+          await exportPromise;
+        });
+
+        expect(writable.abort).toHaveBeenCalledTimes(1);
+        expect(writable.close).not.toHaveBeenCalled();
+        if (cancelPhase === 'createWritable') {
+          expect(writable.write).not.toHaveBeenCalled();
+        }
+        expect(window.alert).not.toHaveBeenCalled();
+      } finally {
+        if (originalShowSaveFilePicker === undefined) {
+          delete (window as typeof window & { showSaveFilePicker?: unknown }).showSaveFilePicker;
+        } else {
+          Object.defineProperty(window, 'showSaveFilePicker', {
+            configurable: true,
+            writable: true,
+            value: originalShowSaveFilePicker
+          });
+        }
+      }
+    }
+  );
 });

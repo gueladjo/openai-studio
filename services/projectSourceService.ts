@@ -5,6 +5,7 @@ import {
   ProjectRemoteIndex,
   ProjectRemoteState,
   ProjectSource,
+  ProjectSourceErrorKind,
   RemoteCleanupTombstone,
   ResolvedProjectContext
 } from '../types';
@@ -12,12 +13,7 @@ import { sha256Text } from './contentAddressing';
 import { getOpenAIErrorDetails } from './openaiService';
 import { MAX_INDEXED_USAGE_BYTES } from '../utils/projectSources';
 
-export type ProjectSourceErrorKind =
-  | 'authentication'
-  | 'quota'
-  | 'unsupported_format'
-  | 'retryable'
-  | 'terminal';
+export type { ProjectSourceErrorKind };
 
 export class ProjectSourceServiceError extends Error {
   constructor(
@@ -43,13 +39,21 @@ const cloneState = (state: ProjectRemoteState): ProjectRemoteState => (
 const remoteFile = (
   projectSourceId: string,
   status: ProjectRemoteFile['status'],
-  fields: { openaiFileId?: string; indexedUsageBytes?: number; lastError?: string } = {}
+  fields: {
+    openaiFileId?: string;
+    indexedUsageBytes?: number;
+    lastError?: string;
+    lastErrorKind?: ProjectSourceErrorKind;
+  } = {}
 ): ProjectRemoteFile => ({
   projectSourceId,
   status,
   ...(fields.openaiFileId === undefined ? {} : { openaiFileId: fields.openaiFileId }),
   ...(fields.indexedUsageBytes === undefined ? {} : { indexedUsageBytes: fields.indexedUsageBytes }),
-  ...(fields.lastError === undefined ? {} : { lastError: fields.lastError.slice(0, 4096) })
+  ...(fields.lastError === undefined ? {} : { lastError: fields.lastError.slice(0, 4096) }),
+  ...(status === 'failed' && fields.lastErrorKind !== undefined
+    ? { lastErrorKind: fields.lastErrorKind }
+    : {})
 });
 
 // A vector store deleted server-side leaves its project disconnected with no
@@ -243,6 +247,23 @@ export const getProjectSourceAvailability = (
   return { expected: true, ready: true };
 };
 
+export const getAutoIndexableProjectSources = (
+  project: Project,
+  state: ProjectRemoteState,
+  apiKeyFingerprint: string
+): ProjectSource[] => {
+  const index = state.indexes[project.id];
+  if (index && index.apiKeyFingerprint !== apiKeyFingerprint) {
+    return [];
+  }
+  return project.sources.filter(source => {
+    if (source.capability === 'direct_attachment') return false;
+    const file = index?.files[source.id];
+    if (!file) return true;
+    return file.status === 'failed' && file.lastErrorKind === 'retryable';
+  });
+};
+
 export class ProjectSourceService {
   private readonly client: ProjectSourceClient;
 
@@ -305,6 +326,7 @@ export class ProjectSourceService {
     const file = index.files[sourceId];
     file.status = 'failed';
     file.lastError = INDEXED_USAGE_LIMIT_MESSAGE;
+    file.lastErrorKind = 'quota';
     // Persist rejection with its File ID before deletion, so interruption or a
     // failed rollback cannot make this source ready or lose its cleanup handle.
     await this.publish(state, persist);
@@ -314,7 +336,7 @@ export class ProjectSourceService {
       const classified = classifyProjectSourceError(error);
       throw new ProjectSourceServiceError(
         `${INDEXED_USAGE_LIMIT_MESSAGE} Cleanup failed: ${classified.message}`,
-        classified.kind,
+        'quota',
         classified.status
       );
     }
@@ -374,7 +396,8 @@ export class ProjectSourceService {
         index.files[source.id] = remoteFile(source.id, 'failed', {
           openaiFileId: previousFileId,
           indexedUsageBytes: previousIndexedUsageBytes,
-          lastError: classified.message
+          lastError: classified.message,
+          lastErrorKind: classified.kind
         });
         await this.publish(next, persist);
         throw classified;
@@ -471,7 +494,8 @@ export class ProjectSourceService {
       index.files[source.id] = remoteFile(source.id, 'failed', {
         openaiFileId: uploadedFileId || previousFileId,
         indexedUsageBytes: index.files[source.id]?.indexedUsageBytes,
-        lastError: classified.message
+        lastError: classified.message,
+        lastErrorKind: classified.kind
       });
       // The index status describes the vector store alone: only a failed
       // store creation leaves it failed, so one rejected source never blocks
@@ -609,23 +633,34 @@ export class ProjectSourceService {
                 continue;
               }
             }
+            const nextStatus = remote.status === 'completed'
+              ? 'ready'
+              : remote.status === 'failed' || remote.status === 'cancelled'
+                ? 'failed'
+                : 'indexing';
             index.files[source.id] = remoteFile(
               source.id,
-              remote.status === 'completed'
-                ? 'ready'
-                : remote.status === 'failed' || remote.status === 'cancelled'
-                  ? 'failed'
-                  : 'indexing',
+              nextStatus,
               {
                 openaiFileId: file.openaiFileId,
                 indexedUsageBytes: remote.usage_bytes,
-                lastError: remote.last_error?.message
+                lastError: remote.last_error?.message,
+                ...(nextStatus === 'failed'
+                  ? {
+                      lastErrorKind: remote.last_error?.code === 'unsupported_file'
+                        ? 'unsupported_format'
+                        : 'terminal'
+                    }
+                  : {})
               }
             );
             mutated = true;
           } else if (source.capability === 'code_interpreter') {
             await this.client.files.retrieve(file.openaiFileId);
-            index.files[source.id] = { ...file, status: 'ready' };
+            index.files[source.id] = remoteFile(source.id, 'ready', {
+              openaiFileId: file.openaiFileId,
+              indexedUsageBytes: file.indexedUsageBytes
+            });
             mutated = true;
           } else {
             index.files[source.id] = remoteFile(source.id, 'failed', {

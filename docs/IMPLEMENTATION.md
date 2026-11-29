@@ -275,7 +275,9 @@ reconciliation, upload/index, deletion, remote cleanup, and API-key switching.
 Ownership begins when work is enqueued, before an asynchronous local blob read,
 and UI busy state is derived from unique operation tokens rather than source IDs.
 Opening a project reconciles interrupted remote state once per project/key pair;
-a failed reconciliation remains retryable. The index-level status describes only
+a failed reconciliation or retryable initial-indexing failure remains retryable
+on reopen, while terminal, unsupported-format, quota, and authentication
+failures remain failed until retried manually. The index-level status describes only
 the project vector store: a rejected or failed source never makes the project's
 other ready sources unavailable. The UI exposes uploading, indexing,
 ready, failed, removing, and needs-indexing states, error/retry, canonical local
@@ -497,6 +499,8 @@ failed project work must be resolved after choosing Keep working.
 The operation registry owns response, title, archive-export, archive-read, caching, and
 workspace-mutation lifetimes. Session deletion and workspace replacement
 invalidate affected operations so late work cannot restore removed state.
+Cancelling a manual export during File System Access writable acquisition or
+write aborts the writable stream instead of closing and committing it.
 Destructive and workspace-wide changes pass through a serialized operation
 queue. The separate project-operation owner serializes every project-source
 mutation and rejects persistence from an invalidated workspace epoch. Restore
@@ -587,9 +591,12 @@ level. Invalid required usage omits usage rather than losing the answer;
 invalid optional counters/breakdowns are omitted without inventing zeros.
 API-derived `incompleteReason`, `outputMessages` phases/bounds, `sources`,
 `generatedFiles`, `responseId`, `fileSearchCallCount`, and `thinkingDuration`
-are similarly normalized at the `services/openaiService.ts` boundary so
-additive or unbounded API metadata cannot fail strict session persistence.
-Persisted records and archive imports retain strict runtime validation.
+are similarly normalized at the `services/openaiService.ts` boundary, and
+`services/responseStreamState.ts` enforces the same 1,000-entry `outputMessages`
+limit on streaming checkpoints and interrupted or stopped turns (preserving full
+accumulated `content`), so additive or unbounded API metadata cannot fail strict
+session persistence. Persisted records and archive imports retain strict runtime
+validation.
 
 Every project request receives an explicit immutable `ResolvedProjectContext`
 captured by `App.tsx` before the user turn is added. The request always sends
@@ -744,7 +751,10 @@ retired project `defaultConfig` key is the one tolerated legacy key: it is
 ignored on read, never written, and excluded from project merge identity.
 
 `ProjectRemoteState` is a separate nonportable registry of project vector-store
-IDs, project-exclusive OpenAI File IDs, transient status/error/usage, SHA-256 API
+IDs, project-exclusive OpenAI File IDs, transient status/error/usage, optional
+failed-file `lastErrorKind` classification (`authentication`, `quota`,
+`unsupported_format`, `retryable`, or `terminal`; omitted on older or non-failed
+records and valid only when `status` is `failed`), SHA-256 API
 key fingerprints, and cleanup tombstones. Fingerprints detect key/account
 mismatch and never replace or preserve the plaintext key. Live indexes must
 reference existing projects and sources; tombstones may intentionally reference
@@ -922,8 +932,9 @@ Permanent project deletion is deliberately outside this undo contract. It
 writes the deletion twice so neither alternating manifest can restore the
 project, advances the tracked workspace revision after each verified commit so a
 failed second publication reconciles state without desynchronizing later saves,
-and clears the current recovery archive once the deletion commits. External ZIP
-files are not modified.
+queues and tracks a save-queue retry of the second publication until a newer
+verified manifest overwrites the fallback slot, and clears the current recovery
+archive once the deletion commits. External ZIP files are not modified.
 
 ## Automatic Backup Contract
 

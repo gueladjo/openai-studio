@@ -145,7 +145,7 @@ export class VersionedSaveQueue<Key extends string> {
 
     const run = (async () => {
       while (!this.disposed && this.queuedKeys.size > 0) {
-        const keys = Array.from(this.queuedKeys);
+        const keys = this.keys.filter(key => this.queuedKeys.has(key));
         let firstError: Error | null = null;
 
         for (const key of keys) {

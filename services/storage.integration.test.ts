@@ -649,6 +649,83 @@ describe('storage public contracts', () => {
     await expect(readField('settings')).resolves.toEqual({ theme: 'light', apiKey: '' });
   });
 
+  it('prevents fallback recovery from resurrecting a deleted project once the second manifest write is retried', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const bytes = new Blob(['delete me'], { type: 'text/plain' });
+    const localBlob = await storage.storeLocalBlob(handle, bytes, 'text/plain');
+    const project = projectFixture({
+      id: 'project-retry-second-slot',
+      sources: [{
+        id: 'source-retry-second-slot',
+        name: 'delete.txt',
+        mimeType: 'text/plain',
+        byteSize: bytes.size,
+        localBlob,
+        capability: 'file_search',
+        addedAt: 1
+      }]
+    });
+    const session = {
+      ...createSession('Project member'),
+      projectId: project.id
+    };
+    const revisionBeforeDelete = await storage.writeWorkspaceState(handle, {
+      sessions: [session],
+      projects: [project]
+    });
+    const manifestA = JSON.parse(
+      await fileSystem.readText('data/workspace_manifest_a.json') || '{}'
+    );
+    const manifestB = JSON.parse(
+      await fileSystem.readText('data/workspace_manifest_b.json') || '{}'
+    );
+    const olderSlot = (manifestA.revision ?? -1) > (manifestB.revision ?? -1) ? 'a' : 'b';
+    fileSystem.failNextWrite(new RegExp(`^data/workspace_manifest_${olderSlot}\\.json$`));
+
+    await expect(storage.writeWorkspaceState(handle, {
+      sessions: [],
+      projects: []
+    }, { publishTwice: true })).rejects.toBeInstanceOf(storage.PartialWorkspacePublishError);
+
+    // Before retrying the failed second write, the fallback manifest slot still
+    // references the deleted project.
+    const staleFallbackManifest = JSON.parse(
+      await fileSystem.readText(`data/workspace_manifest_${olderSlot}.json`) || '{}'
+    );
+    expect(staleFallbackManifest.revision).toBe(revisionBeforeDelete);
+    expect(JSON.parse(
+      await fileSystem.readText(`data/objects/${staleFallbackManifest.projects.sha256}.json`) || '[]'
+    )).toHaveLength(1);
+
+    // Retrying with an empty delta republishes the committed deletion to the
+    // fallback slot and collects orphaned blobs.
+    const syncedRevision = await storage.writeWorkspaceState(handle, {});
+    expect(syncedRevision).toBe(revisionBeforeDelete + 2);
+    for (const slot of ['a', 'b']) {
+      const manifest = JSON.parse(
+        await fileSystem.readText(`data/workspace_manifest_${slot}.json`) || '{}'
+      );
+      expect(manifest.sessions).toEqual([]);
+      expect(JSON.parse(
+        await fileSystem.readText(`data/objects/${manifest.projects.sha256}.json`) || '[]'
+      )).toEqual([]);
+    }
+    await expect(storage.readLocalBlob(handle, localBlob)).resolves.toBeNull();
+
+    // Even if the newest manifest slot later becomes unreadable, fallback
+    // recovery reads the alternate slot and keeps the project permanently deleted.
+    await fileSystem.writeText(`data/workspace_manifest_${olderSlot}.json`, '{corrupt');
+    vi.resetModules();
+    const reloadedStorage = await import('./storage');
+    const reloadedHandle = await reloadedStorage.getStorageHandle();
+    await expect(reloadedStorage.synchronizeWorkspaceRevision(reloadedHandle))
+      .resolves.toBe(revisionBeforeDelete + 1);
+    const recovered = await reloadedStorage.readWorkspaceState(reloadedHandle);
+    expect(recovered.projects).toEqual([]);
+    expect(recovered.sessions).toEqual([]);
+    warn.mockRestore();
+  });
+
   it('turns replaced remote indexes into nonportable cleanup tombstones', async () => {
     const bytes = new Blob(['remote source'], { type: 'text/plain' });
     const localBlob = await storage.storeLocalBlob(handle, bytes, 'text/plain');

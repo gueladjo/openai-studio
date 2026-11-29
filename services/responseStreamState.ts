@@ -3,10 +3,12 @@ import {
   AssistantPhase,
   Message
 } from '../types';
+import { MAX_OUTPUT_MESSAGES_PER_MESSAGE } from './workspaceSchema';
 
 export interface ResponseStreamSnapshot {
   content: string;
   outputMessages: AssistantOutputMessage[];
+  outputMessagesOverflowed?: boolean;
   thinking: string;
 }
 
@@ -44,6 +46,7 @@ const orderedOutputs = (
 export class ResponseStreamState {
   private content = '';
   private readonly outputMessages = new Map<number, AssistantOutputMessage>();
+  private outputMessagesOverflowed = false;
   private thinking = '';
   private pendingContent = '';
   private readonly pendingOutputDeltas: PendingOutputDelta[] = [];
@@ -68,16 +71,29 @@ export class ResponseStreamState {
     const thinkingChanged = this.pendingThinking.length > 0;
 
     this.content += this.pendingContent;
-    this.pendingOutputDeltas.forEach(delta => (
-      appendOutputDelta(this.outputMessages, delta)
-    ));
+    if (!this.outputMessagesOverflowed) {
+      for (const delta of this.pendingOutputDeltas) {
+        if (
+          !this.outputMessages.has(delta.outputIndex) &&
+          this.outputMessages.size >= MAX_OUTPUT_MESSAGES_PER_MESSAGE
+        ) {
+          this.outputMessagesOverflowed = true;
+          this.outputMessages.clear();
+          break;
+        }
+        appendOutputDelta(this.outputMessages, delta);
+      }
+    }
     this.thinking += this.pendingThinking;
     this.clearPending();
 
     return {
       snapshot: {
         content: this.content,
-        outputMessages: orderedOutputs(this.outputMessages),
+        outputMessages: this.outputMessagesOverflowed
+          ? []
+          : orderedOutputs(this.outputMessages),
+        ...(this.outputMessagesOverflowed ? { outputMessagesOverflowed: true } : {}),
         thinking: this.thinking
       },
       textChanged,
@@ -120,16 +136,29 @@ export const applyResponseStreamSnapshot = (
   snapshot: ResponseStreamSnapshot,
   status: 'streaming' | 'stopped',
   timestamp = message.timestamp
-): Message => ({
-  ...message,
-  content: snapshot.content || message.content || (status === 'stopped' ? 'Stopped.' : ''),
-  outputMessages: snapshot.outputMessages.length
-    ? snapshot.outputMessages
-    : message.outputMessages,
-  thinking: snapshot.thinking || message.thinking,
-  status,
-  timestamp
-});
+): Message => {
+  const nextOutputMessages = (
+    snapshot.outputMessagesOverflowed ||
+    snapshot.outputMessages.length > MAX_OUTPUT_MESSAGES_PER_MESSAGE
+  )
+    ? undefined
+    : snapshot.outputMessages.length
+      ? snapshot.outputMessages
+      : message.outputMessages;
+  const nextMessage: Message = {
+    ...message,
+    content: snapshot.content || message.content || (status === 'stopped' ? 'Stopped.' : ''),
+    thinking: snapshot.thinking || message.thinking,
+    status,
+    timestamp
+  };
+  if (nextOutputMessages) {
+    nextMessage.outputMessages = nextOutputMessages;
+  } else {
+    delete nextMessage.outputMessages;
+  }
+  return nextMessage;
+};
 
 export const responseStreamSnapshotMatchesMessage = (
   message: Message,

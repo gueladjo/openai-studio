@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { Message } from '../types';
+import { sessionFixture } from '../test/fixtures';
+import { MAX_OUTPUT_MESSAGES_PER_MESSAGE, parseStoredSessions } from './workspaceSchema';
 import {
   applyResponseStreamSnapshot,
   hasResponseStreamOutput,
@@ -79,5 +81,40 @@ describe('ResponseStreamState', () => {
     expect(responseStreamSnapshotMatchesMessage(message, snapshot)).toBe(false);
     const applied = applyResponseStreamSnapshot(message, snapshot, 'streaming');
     expect(responseStreamSnapshotMatchesMessage(applied, snapshot)).toBe(true);
+  });
+
+  it('drops detailed outputMessages while preserving accumulated text past the 1,000-item schema cap', () => {
+    const state = new ResponseStreamState();
+    for (let index = 0; index < MAX_OUTPUT_MESSAGES_PER_MESSAGE; index += 1) {
+      state.appendText(`p${index};`, index, 'final_answer');
+    }
+    const atLimitSnapshot = state.checkpoint().snapshot;
+    expect(atLimitSnapshot.outputMessages).toHaveLength(MAX_OUTPUT_MESSAGES_PER_MESSAGE);
+    expect(atLimitSnapshot.outputMessagesOverflowed).toBeUndefined();
+
+    const messageAtLimit = applyResponseStreamSnapshot(placeholder(), atLimitSnapshot, 'streaming');
+    expect(messageAtLimit.outputMessages).toHaveLength(MAX_OUTPUT_MESSAGES_PER_MESSAGE);
+
+    // Crossing the limit on a subsequent checkpoint clears the prior detailed
+    // list so the message stays valid and falls back to full accumulated text.
+    state.appendText(`p${MAX_OUTPUT_MESSAGES_PER_MESSAGE};`, MAX_OUTPUT_MESSAGES_PER_MESSAGE, 'final_answer');
+    const overflowSnapshot = state.checkpoint().snapshot;
+    expect(overflowSnapshot.outputMessages).toEqual([]);
+    expect(overflowSnapshot.outputMessagesOverflowed).toBe(true);
+    expect(responseStreamSnapshotMatchesMessage(messageAtLimit, overflowSnapshot)).toBe(false);
+
+    const overflowMessage = applyResponseStreamSnapshot(messageAtLimit, overflowSnapshot, 'stopped', 2);
+    expect(overflowMessage.outputMessages).toBeUndefined();
+    expect(overflowMessage.content).toContain('p0;');
+    expect(overflowMessage.content).toContain(`p${MAX_OUTPUT_MESSAGES_PER_MESSAGE};`);
+    expect(() => parseStoredSessions([
+      sessionFixture({
+        id: 'session-stream-overflow',
+        messages: [
+          { id: 'u1', role: 'user', content: 'Stream many parts', timestamp: 1 },
+          overflowMessage
+        ]
+      })
+    ])).not.toThrow();
   });
 });

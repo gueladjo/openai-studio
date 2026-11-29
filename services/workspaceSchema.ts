@@ -60,6 +60,13 @@ const PROJECT_ICONS = new Set(['folder', 'briefcase', 'code', 'book', 'research'
 const PROJECT_SOURCE_CAPABILITIES = new Set(['file_search', 'code_interpreter', 'direct_attachment']);
 const PROJECT_REMOTE_STATUSES = new Set(['disconnected', 'creating', 'ready', 'failed', 'deleting']);
 const PROJECT_REMOTE_FILE_STATUSES = new Set(['uploading', 'indexing', 'ready', 'failed', 'removing']);
+const PROJECT_SOURCE_ERROR_KINDS = new Set([
+  'authentication',
+  'quota',
+  'unsupported_format',
+  'retryable',
+  'terminal'
+]);
 
 export interface AppSettings {
   theme: 'dark' | 'light';
@@ -670,7 +677,8 @@ const parseProjectRemoteFile = (
     'openaiFileId',
     'status',
     'indexedUsageBytes',
-    'lastError'
+    'lastError',
+    'lastErrorKind'
   ]);
   if (file.projectSourceId !== sourceId) fail(`${path}.projectSourceId`, 'must match its registry key');
   if (projectSourceIds && !projectSourceIds.has(sourceId)) {
@@ -680,6 +688,10 @@ const parseProjectRemoteFile = (
   assertEnum(file.status, `${path}.status`, PROJECT_REMOTE_FILE_STATUSES);
   assertOptionalSafeInteger(file.indexedUsageBytes, `${path}.indexedUsageBytes`, 0, Number.MAX_SAFE_INTEGER);
   assertOptionalString(file.lastError, `${path}.lastError`, MAX_SHORT_TEXT_LENGTH);
+  assertOptionalEnum(file.lastErrorKind, `${path}.lastErrorKind`, PROJECT_SOURCE_ERROR_KINDS);
+  if (file.lastErrorKind !== undefined && file.status !== 'failed') {
+    fail(`${path}.lastErrorKind`, 'requires a failed file status');
+  }
   return file as unknown as ProjectRemoteFile;
 };
 

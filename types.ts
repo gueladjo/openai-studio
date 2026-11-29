@@ -235,12 +235,20 @@ export type ProjectRemoteFileStatus =
   | 'failed'
   | 'removing';
 
+export type ProjectSourceErrorKind =
+  | 'authentication'
+  | 'quota'
+  | 'unsupported_format'
+  | 'retryable'
+  | 'terminal';
+
 export interface ProjectRemoteFile {
   projectSourceId: string;
   openaiFileId?: string;
   status: ProjectRemoteFileStatus;
   indexedUsageBytes?: number;
   lastError?: string;
+  lastErrorKind?: ProjectSourceErrorKind;
 }
 
 export interface ProjectRemoteIndex {

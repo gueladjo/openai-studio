@@ -513,6 +513,69 @@ describe('workspace runtime schema', () => {
     }, [createProject()])).toThrow('must reference a source in the same project');
   });
 
+  it('validates optional lastErrorKind on failed project remote files', () => {
+    const project = createProject();
+    const sourceId = project.sources[0].id;
+    const valid = parseProjectRemoteState({
+      indexes: {
+        [project.id]: {
+          projectId: project.id,
+          apiKeyFingerprint: 'b'.repeat(64),
+          status: 'ready',
+          usageBytes: 0,
+          files: {
+            [sourceId]: {
+              projectSourceId: sourceId,
+              status: 'failed',
+              lastError: 'Service unavailable.',
+              lastErrorKind: 'retryable'
+            }
+          }
+        }
+      },
+      cleanupTombstones: []
+    }, [project]);
+    expect(valid.indexes[project.id].files[sourceId].lastErrorKind).toBe('retryable');
+
+    expect(() => parseProjectRemoteState({
+      indexes: {
+        [project.id]: {
+          projectId: project.id,
+          apiKeyFingerprint: 'b'.repeat(64),
+          status: 'ready',
+          usageBytes: 0,
+          files: {
+            [sourceId]: {
+              projectSourceId: sourceId,
+              status: 'ready',
+              lastErrorKind: 'retryable'
+            }
+          }
+        }
+      },
+      cleanupTombstones: []
+    }, [project])).toThrow('lastErrorKind requires a failed file status');
+
+    expect(() => parseProjectRemoteState({
+      indexes: {
+        [project.id]: {
+          projectId: project.id,
+          apiKeyFingerprint: 'b'.repeat(64),
+          status: 'ready',
+          usageBytes: 0,
+          files: {
+            [sourceId]: {
+              projectSourceId: sourceId,
+              status: 'failed',
+              lastErrorKind: 'transient'
+            }
+          }
+        }
+      },
+      cleanupTombstones: []
+    }, [project])).toThrow('lastErrorKind has an unsupported value');
+  });
+
   it('reports schema-invalid JSON distinctly from syntax-invalid JSON', () => {
     expect(() => parseJsonText(
       'sessions.json',

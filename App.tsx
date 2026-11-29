@@ -101,6 +101,7 @@ import {
   createProjectCleanupTombstone,
   createSourceCleanupTombstone,
   fingerprintApiKey,
+  getAutoIndexableProjectSources,
   getProjectSourceAvailability,
   resolveProjectContext
 } from './services/projectSourceService';
@@ -130,21 +131,24 @@ type SaveKey =
   | 'instructions'
   | 'settings'
   | 'projects'
-  | 'projectRemoteState';
+  | 'projectRemoteState'
+  | 'manifestSync';
 
 const SAVE_KEYS: SaveKey[] = [
   'sessions',
   'instructions',
   'settings',
   'projects',
-  'projectRemoteState'
+  'projectRemoteState',
+  'manifestSync'
 ];
 const SAVE_DELAYS: Record<SaveKey, number> = {
   sessions: 1000,
   instructions: 500,
   settings: 500,
   projects: 500,
-  projectRemoteState: 0
+  projectRemoteState: 0,
+  manifestSync: 0
 };
 const SESSION_SAVE_MAX_WAIT_MS = 5000;
 const SAVE_RETRY_DELAYS_MS = [500, 1500, 5000] as const;
@@ -431,6 +435,20 @@ function App() {
   }, []);
 
   const forceImmediateSessionSaveRef = useRef(false);
+  // Tracks the committed revision of a permanent project deletion whose second
+  // manifest publication failed, until a newer verified commit overwrites the
+  // fallback manifest slot.
+  const pendingDeletionSecondPublishRef = useRef<number | null>(null);
+
+  const notePublishedRevision = useCallback((revision: number | null): void => {
+    if (
+      revision !== null &&
+      pendingDeletionSecondPublishRef.current !== null &&
+      revision > pendingDeletionSecondPublishRef.current
+    ) {
+      pendingDeletionSecondPublishRef.current = null;
+    }
+  }, []);
 
   const handleRevisionConflict = useCallback(async (
     handle: FileSystemDirectoryHandle,
@@ -459,6 +477,30 @@ function App() {
       throw new Error('This tab no longer has permission to save the workspace.');
     }
 
+    if (key === 'manifestSync') {
+      const targetRevision = pendingDeletionSecondPublishRef.current;
+      if (targetRevision === null) return;
+      const currentRevision = getWorkspaceRevision();
+      if (currentRevision !== null && currentRevision > targetRevision) {
+        pendingDeletionSecondPublishRef.current = null;
+        return;
+      }
+      try {
+        const revision = await writeWorkspaceState(handle, {});
+        if (pendingDeletionSecondPublishRef.current === targetRevision) {
+          pendingDeletionSecondPublishRef.current = null;
+        } else {
+          notePublishedRevision(revision);
+        }
+        workspaceCoordinatorRef.current?.publishUpdate(revision);
+        void backupSchedulerRef.current?.evaluate().catch(() => undefined);
+      } catch (error) {
+        await handleRevisionConflict(handle, error);
+        throw error;
+      }
+      return;
+    }
+
     const changes = {
       sessions: () => ({ sessions: sessionsRef.current }),
       instructions: () => ({ instructions: systemInstructionsRef.current }),
@@ -469,13 +511,14 @@ function App() {
 
     try {
       const revision = await writeWorkspaceState(handle, changes);
+      notePublishedRevision(revision);
       workspaceCoordinatorRef.current?.publishUpdate(revision);
       void backupSchedulerRef.current?.evaluate().catch(() => undefined);
     } catch (error) {
       await handleRevisionConflict(handle, error);
       throw error;
     }
-  }, [handleRevisionConflict]);
+  }, [handleRevisionConflict, notePublishedRevision]);
 
   const getSaveQueue = useCallback((): VersionedSaveQueue<SaveKey> => {
     if (!saveQueueRef.current || saveQueueRef.current.isDisposed) {
@@ -951,10 +994,15 @@ function App() {
             .catch(() => undefined)
             .then(async () => {
               await loadWorkspaceData(handle, role);
+              const reloadedRevision = getWorkspaceRevision();
+              notePublishedRevision(reloadedRevision);
               if (role === 'writer' && coordinator.canWrite) {
                 workspaceCanWriteRef.current = true;
                 setIsWorkspaceReadOnly(false);
-                coordinator.publishUpdate(getWorkspaceRevision());
+                if (pendingDeletionSecondPublishRef.current !== null) {
+                  scheduleSave('manifestSync', true);
+                }
+                coordinator.publishUpdate(reloadedRevision);
                 void backupSchedulerRef.current?.evaluate().catch(() => undefined);
               }
             })
@@ -988,6 +1036,7 @@ function App() {
               canRun: () => (
                 workspaceCanWriteRef.current &&
                 !workspaceMutationBlockedRef.current &&
+                pendingDeletionSecondPublishRef.current === null &&
                 activeRequestsRef.current.size === 0 &&
                 operationRegistryRef.current.getOperations().length === 0 &&
                 !projectOperationOwnerRef.current!.isBusy
@@ -1258,6 +1307,7 @@ function App() {
       throw error;
     }
     assertProjectOperationCurrent(operation);
+    notePublishedRevision(revision);
     commitProjectRemoteState(state, true);
     workspaceCoordinatorRef.current?.publishUpdate(revision);
   };
@@ -1320,9 +1370,11 @@ function App() {
     operation: ProjectOperation,
     projectId: string,
     entries: Array<{ source: ProjectSource; loadBlob: () => Promise<Blob> }>,
-    options: { throwOnError?: boolean } = {}
+    options: { throwOnError?: boolean | 'retryable' } = {}
   ): Promise<void> => {
+    if (entries.length === 0) return;
     let lastError: unknown = null;
+    let lastRetryableError: unknown = null;
     for (const { source, loadBlob } of entries) {
       try {
         const blob = await loadBlob();
@@ -1330,10 +1382,15 @@ function App() {
       } catch (error) {
         if (isAbortError(error)) throw error;
         lastError = error;
+        if (!(error instanceof ProjectSourceServiceError) || error.kind === 'retryable') {
+          lastRetryableError = error;
+        }
       }
     }
     setProjectActionError(lastError ? getErrorMessage(lastError) : null);
-    if (lastError && options.throwOnError) {
+    if (options.throwOnError === 'retryable') {
+      if (lastRetryableError) throw lastRetryableError;
+    } else if (lastError && options.throwOnError) {
       throw lastError;
     }
   };
@@ -1484,6 +1541,7 @@ function App() {
           throw error;
         }
         assertProjectOperationCurrent(operation);
+        notePublishedRevision(revision);
         syncedProjectsRef.current = nextProjects;
         updateProjectsState(nextProjects);
         commitProjectRemoteState(nextRemoteState, true);
@@ -1539,17 +1597,20 @@ function App() {
         };
         memberSessions.forEach(session => invalidateSessionOperations(session.id));
         let committedRevision: number;
-        let partialPublishError: PartialWorkspacePublishError | null = null;
         try {
           committedRevision = await writeWorkspaceState(handle, {
             sessions: nextSessions,
             projects: nextProjects,
             projectRemoteState: nextRemoteState
           }, { publishTwice: true });
+          pendingDeletionSecondPublishRef.current = null;
         } catch (error) {
           if (error instanceof PartialWorkspacePublishError) {
             committedRevision = error.committedRevision;
-            partialPublishError = error;
+            pendingDeletionSecondPublishRef.current = Math.max(
+              pendingDeletionSecondPublishRef.current ?? -1,
+              committedRevision
+            );
           } else {
             await handleRevisionConflict(handle, error);
             throw error;
@@ -1583,14 +1644,14 @@ function App() {
           if (isAbortError(error)) throw error;
           cleanupError = error;
         }
-        if (partialPublishError || recoveryClearError) {
-          projectOperationOwnerRef.current!.reportFailure(
-            partialPublishError || recoveryClearError
-          );
+        if (pendingDeletionSecondPublishRef.current !== null) {
+          scheduleSave('manifestSync', true);
         }
-        if (partialPublishError || recoveryClearError || cleanupError) {
+        if (recoveryClearError) {
+          projectOperationOwnerRef.current!.reportFailure(recoveryClearError);
+        }
+        if (recoveryClearError || cleanupError) {
           const messages = [
-            ...(partialPublishError ? [getErrorMessage(partialPublishError)] : []),
             ...(recoveryClearError
               ? [`Undo recovery archive could not be cleared: ${getErrorMessage(recoveryClearError)}`]
               : []),
@@ -1799,18 +1860,19 @@ function App() {
           projectsRef.current
         );
         setRemoteStateForOperation(operation, reconciled);
-        const unindexedSources = currentProject.sources.filter(source => (
-          source.capability !== 'direct_attachment' &&
-          !projectRemoteStateRef.current.indexes[currentProject.id]?.files[source.id]
-        ));
-        await indexProjectSources(operation, currentProject.id, unindexedSources.map(source => ({
+        const sourcesToIndex = getAutoIndexableProjectSources(
+          currentProject,
+          projectRemoteStateRef.current,
+          fingerprint
+        );
+        await indexProjectSources(operation, currentProject.id, sourcesToIndex.map(source => ({
           source,
           loadBlob: async () => {
             const blob = await readProjectSourceBlob(source);
             assertProjectOperationCurrent(operation);
             return blob;
           }
-        })), { throwOnError: true });
+        })), { throwOnError: 'retryable' });
       }
     );
     void pending?.catch(reportProjectError);
@@ -2753,6 +2815,11 @@ function App() {
       kind: 'workspace-export'
     });
     const controller = operation.controller;
+    const assertExportCurrent = () => {
+      if (!operationRegistryRef.current.isCurrent(operation)) {
+        throw createOperationAbortError();
+      }
+    };
     archiveAbortRef.current?.abort();
     archiveAbortRef.current = controller;
     try {
@@ -2770,13 +2837,9 @@ function App() {
             }]
           })
         : null;
-      if (!operationRegistryRef.current.isCurrent(operation)) {
-        throw createOperationAbortError();
-      }
+      assertExportCurrent();
       await flushPendingSaves();
-      if (!operationRegistryRef.current.isCurrent(operation)) {
-        throw createOperationAbortError();
-      }
+      assertExportCurrent();
       const snapshot = await readWorkspaceSnapshot(dirHandle);
       const archive = await createWorkspaceArchive(snapshot, {
         reason: 'manual',
@@ -2788,9 +2851,7 @@ function App() {
         onProgress: setArchiveProgress,
         retainBlobs: false
       });
-      if (!operationRegistryRef.current.isCurrent(operation)) {
-        throw createOperationAbortError();
-      }
+      assertExportCurrent();
       const filename = createManagedBackupFilename(
         validated.manifest.createdAt,
         validated.manifest.backupId
@@ -2805,7 +2866,9 @@ function App() {
       if (fileHandle) {
         const writable = await fileHandle.createWritable();
         try {
+          assertExportCurrent();
           await writable.write(archive);
+          assertExportCurrent();
           await writable.close();
         } catch (writeError) {
           if (typeof writable.abort === 'function') {
@@ -2969,6 +3032,7 @@ function App() {
         archiveAbortRef.current = null;
         setArchiveProgress(null);
       }
+      notePublishedRevision(result.revision);
       workspaceCoordinatorRef.current?.publishUpdate(result.revision);
       await loadWorkspaceData(
         handle,
@@ -3039,7 +3103,9 @@ function App() {
         }
         await stopActiveResponsesForMutation();
         await undoLastWorkspaceMutation(handle);
-        workspaceCoordinatorRef.current?.publishUpdate(getWorkspaceRevision());
+        const restoredRevision = getWorkspaceRevision();
+        notePublishedRevision(restoredRevision);
+        workspaceCoordinatorRef.current?.publishUpdate(restoredRevision);
         await loadWorkspaceData(handle, 'writer');
       });
       setUndoWorkspaceAction(null);
