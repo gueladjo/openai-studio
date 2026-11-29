@@ -108,7 +108,7 @@ type PermissionCapableDirectoryHandle = FileSystemDirectoryHandle & {
   requestPermission(options: { mode: 'readwrite' }): Promise<PermissionState>;
 };
 
-class FileSystemAccessBackupDestination implements BackupDestination {
+export class FileSystemAccessBackupDestination implements BackupDestination {
   readonly kind = 'file-system-access' as const;
 
   constructor(private readonly directory: FileSystemDirectoryHandle) {}
@@ -152,10 +152,19 @@ class FileSystemAccessBackupDestination implements BackupDestination {
     const partialHandle = await this.directory.getFileHandle(partialName, {
       create: true
     });
+    let finalWriteStarted = false;
+    let finalVerified = false;
     try {
       const writable = await partialHandle.createWritable();
-      await writable.write(archive);
-      await writable.close();
+      try {
+        await writable.write(archive);
+        await writable.close();
+      } catch (error) {
+        if (typeof writable.abort === 'function') {
+          await writable.abort().catch(() => undefined);
+        }
+        throw error;
+      }
       const staged = await partialHandle.getFile();
       if (
         staged.size !== archive.size ||
@@ -170,9 +179,17 @@ class FileSystemAccessBackupDestination implements BackupDestination {
         const finalHandle = await this.directory.getFileHandle(filename, {
           create: true
         });
+        finalWriteStarted = true;
         const finalWritable = await finalHandle.createWritable();
-        await finalWritable.write(staged);
-        await finalWritable.close();
+        try {
+          await finalWritable.write(staged);
+          await finalWritable.close();
+        } catch (error) {
+          if (typeof finalWritable.abort === 'function') {
+            await finalWritable.abort().catch(() => undefined);
+          }
+          throw error;
+        }
         const finalFile = await finalHandle.getFile();
         if (
           finalFile.size !== archive.size ||
@@ -180,9 +197,21 @@ class FileSystemAccessBackupDestination implements BackupDestination {
         ) {
           throw new Error('The final backup failed read-back verification.');
         }
-        await this.directory.removeEntry(partialName);
+        finalVerified = true;
+        try {
+          await this.directory.removeEntry(partialName);
+        } catch {
+          // The stale partial is safely ignored and cleaned on a later reconnect.
+        }
       }
     } catch (error) {
+      if (finalWriteStarted && !finalVerified) {
+        try {
+          await this.directory.removeEntry(filename);
+        } catch {
+          // Best-effort cleanup if the unverified final file cannot be removed.
+        }
+      }
       try {
         await this.directory.removeEntry(partialName);
       } catch {

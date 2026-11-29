@@ -29,8 +29,11 @@ import {
   type SystemInstruction
 } from './types';
 
+import { parseStoredSessions } from './services/workspaceSchema';
+
 interface CapturedChatAreaProps {
   session: Session | null;
+  apiKey: string;
   isLoading: boolean;
   onSendMessage: (
     sessionId: string,
@@ -47,6 +50,7 @@ interface CapturedChatAreaProps {
 interface CapturedSidebarProps {
   sessions: Session[];
   projects: Project[];
+  apiKey: string;
   isDarkMode: boolean;
   toggleTheme: () => void;
   currentSessionId: string | null;
@@ -74,6 +78,10 @@ interface CapturedProjectHomeProps {
   onAddSources: (files: File[]) => void;
   onRetrySource: (source: Project['sources'][number]) => void;
   onDeleteProject: () => void;
+}
+
+interface CapturedConfigPanelProps {
+  onDeleteSystemInstruction: (id: string) => void;
 }
 
 interface GenerateOptions {
@@ -117,6 +125,7 @@ const mocks = vi.hoisted(() => ({
   bundledApiKey: '',
   theme: 'dark' as 'dark' | 'light',
   chatAreaProps: null as CapturedChatAreaProps | null,
+  configPanelProps: null as CapturedConfigPanelProps | null,
   chatAreaMountCount: 0,
   chatAreaUnmountCount: 0,
   confirmChatDeletion: vi.fn(),
@@ -196,7 +205,8 @@ vi.mock('./components/Sidebar', () => ({
 }));
 
 vi.mock('./components/ConfigPanel', () => ({
-  ConfigPanel: () => {
+  ConfigPanel: (props: CapturedConfigPanelProps) => {
+    mocks.configPanelProps = props;
     React.useEffect(() => {
       mocks.configPanelMountCount += 1;
       return () => {
@@ -335,6 +345,7 @@ describe('App workspace and request lifecycle', () => {
     mocks.bundledApiKey = '';
     mocks.theme = 'dark';
     mocks.chatAreaProps = null;
+    mocks.configPanelProps = null;
     mocks.chatAreaMountCount = 0;
     mocks.chatAreaUnmountCount = 0;
     mocks.sidebarProps = null;
@@ -1490,21 +1501,37 @@ describe('App workspace and request lifecycle', () => {
     expect(mocks.generateResponse).not.toHaveBeenCalled();
   });
 
-  it.each(['regenerate', 'retry'])('preserves the prompt when using %s', async action => {
+  it.each(['regenerate', 'retry'])('preserves the prompt and assigns a schema-valid requestId when using %s', async action => {
     const user: Message = { id: 'u1', role: 'user', content: 'Original', timestamp: 1 };
     mocks.loadedSessions[0].messages = [user,
       { id: 'a1', role: 'assistant', content: 'Old answer', timestamp: 2,
-        status: action === 'retry' ? 'error' : 'complete' }
+        status: action === 'retry' ? 'error' : 'complete', modelName: 'GPT-6.2 Astra' }
     ];
-    mocks.generateResponse.mockResolvedValue(completedResult('New answer'));
+    const response = createDeferred<GenerateResult>();
+    mocks.generateResponse.mockReturnValue(response.promise);
     await renderApp();
     await finishInitialization();
     await act(async () => {
       if (action === 'retry') await getChatAreaProps().onRetryFailedMessage('a1');
       else await getChatAreaProps().onRegenerateResponse();
     });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
     await flushMicrotasks();
-    expect(mocks.generateResponse.mock.calls[0][0]).toEqual([user]);
+
+    const sentUser = mocks.generateResponse.mock.calls[0][0][0] as Message;
+    expect(sentUser).toMatchObject(user);
+    expect(typeof sentUser.requestId).toBe('string');
+    const pendingSessionWrite = mocks.writeWorkspaceState.mock.calls
+      .map(call => call[1]?.sessions)
+      .find(Boolean);
+    expect(pendingSessionWrite).toBeDefined();
+    expect(() => parseStoredSessions(pendingSessionWrite)).not.toThrow();
+    expect(pendingSessionWrite[0].pendingRequest?.id).toBe(sentUser.requestId);
+
+    response.resolve(completedResult('New answer'));
+    await flushMicrotasks();
     expect(getChatAreaProps().session?.messages[1].content).toBe('New answer');
     expect(mocks.generateChatTitle).not.toHaveBeenCalled();
     expect(getChatAreaProps().session?.title).toBe('Session A');
@@ -2126,9 +2153,8 @@ describe('App workspace and request lifecycle', () => {
     await act(async () => {
       getSidebarProps().onNewProject();
     });
-    await flushMicrotasks();
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(500);
+      await vi.advanceTimersByTimeAsync(0);
     });
     await flushMicrotasks();
 
@@ -2509,5 +2535,205 @@ describe('App workspace and request lifecycle', () => {
     });
     await flushMicrotasks(12);
     expect(mocks.projectSourceReconcile).toHaveBeenCalledTimes(3);
+  });
+
+  it('skips startup and post-restore writes when loaded workspace state is clean', async () => {
+    const cleanSettings = {
+      theme: 'dark' as const,
+      apiKey: 'workspace-key',
+      lastActiveSessionId: 'session-a'
+    };
+    mocks.readWorkspaceState.mockImplementation(async () => ({
+      sessions: mocks.loadedSessions,
+      settings: cleanSettings,
+      instructions: mocks.loadedInstructions,
+      projects: mocks.loadedProjects,
+      projectRemoteState: mocks.loadedProjectRemoteState
+    }));
+
+    await renderApp();
+    await finishInitialization();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_000);
+    });
+    await flushMicrotasks();
+    expect(mocks.writeWorkspaceState).not.toHaveBeenCalled();
+
+    // Post-restore reload of clean workspace state also writes zero extra generations.
+    mocks.restoreWorkspaceArchive.mockResolvedValue({
+      revision: mocks.currentRevision + 1
+    });
+    await startArchiveMutation('restore');
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_000);
+    });
+    await flushMicrotasks();
+    expect(mocks.writeWorkspaceState).not.toHaveBeenCalled();
+  });
+
+  it('persists only mutated slices on startup when recovery or settings repair occurs', async () => {
+    mocks.loadedSessions[0].pendingRequest = {
+      id: 'req-interrupted',
+      userMessageId: 'u1',
+      assistantMessageId: 'a1',
+      createdAt: 1
+    };
+    mocks.loadedSessions[0].messages = [
+      { id: 'u1', requestId: 'req-interrupted', role: 'user', content: 'Hi', timestamp: 1 },
+      {
+        id: 'a1',
+        requestId: 'req-interrupted',
+        role: 'assistant',
+        content: '',
+        status: 'streaming',
+        modelName: 'GPT-6.2 Astra',
+        timestamp: 1
+      }
+    ];
+    const danglingSettings = {
+      theme: 'dark' as const,
+      apiKey: 'workspace-key',
+      lastActiveSessionId: 'deleted-session'
+    };
+    mocks.readWorkspaceState.mockImplementation(async () => ({
+      sessions: mocks.loadedSessions,
+      settings: danglingSettings,
+      instructions: mocks.loadedInstructions,
+      projects: mocks.loadedProjects,
+      projectRemoteState: mocks.loadedProjectRemoteState
+    }));
+
+    await renderApp();
+    await finishInitialization();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_200);
+    });
+    await flushMicrotasks();
+
+    const writtenKeys = mocks.writeWorkspaceState.mock.calls.flatMap(call => Object.keys(call[1]));
+    expect(writtenKeys).toContain('sessions');
+    expect(writtenKeys).toContain('settings');
+    expect(writtenKeys).not.toContain('instructions');
+    expect(writtenKeys).not.toContain('projects');
+    expect(writtenKeys).not.toContain('projectRemoteState');
+  });
+
+  it('does not write an extra projectRemoteState generation after persistRemoteState commits during reconcile', async () => {
+    const project = createProject('project-reconcile-no-dup');
+    mocks.loadedProjects = [project];
+    mocks.projectSourceReconcile.mockImplementation(async (
+      _projects: Project[],
+      state: ProjectRemoteState,
+      _fingerprint: string,
+      persist: (next: ProjectRemoteState) => Promise<void>
+    ) => {
+      const updated: ProjectRemoteState = {
+        ...state,
+        indexes: {
+          [project.id]: {
+            projectId: project.id,
+            apiKeyFingerprint: 'fp',
+            status: 'ready',
+            usageBytes: 128,
+            files: {}
+          }
+        }
+      };
+      await persist(updated);
+      return updated;
+    });
+
+    await renderApp();
+    await finishInitialization();
+    await drainInitialSaves();
+
+    await act(async () => {
+      getSidebarProps().onSelectProject(project.id);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_200);
+    });
+    await flushMicrotasks();
+
+    expect(mocks.writeWorkspaceState).toHaveBeenCalledTimes(1);
+    expect(mocks.writeWorkspaceState.mock.calls[0][1]).toHaveProperty('projectRemoteState');
+  });
+
+  it('enables uncached generated-file downloads in ChatArea when only a compiled local key is present', async () => {
+    mocks.apiKey = '';
+    mocks.bundledApiKey = 'bundled-env-key';
+
+    await renderApp();
+    await finishInitialization();
+
+    expect(getChatAreaProps().apiKey).toBe('bundled-env-key');
+    expect(getSidebarProps().apiKey).toBe('');
+  });
+
+  it('registers manual workspace export in the operation registry so workspace invalidation aborts it', async () => {
+    const archiveDeferred = createDeferred<Blob>();
+    let capturedSignal: AbortSignal | undefined;
+    mocks.createWorkspaceArchive.mockImplementation((
+      _snapshot: unknown,
+      options?: { signal?: AbortSignal }
+    ) => {
+      capturedSignal = options?.signal;
+      return archiveDeferred.promise;
+    });
+
+    await renderApp();
+    await finishInitialization();
+    await drainInitialSaves();
+
+    let exportPromise!: Promise<void>;
+    await act(async () => {
+      exportPromise = getSidebarProps().onExportData();
+    });
+    await flushMicrotasks();
+    expect(capturedSignal).toBeDefined();
+    expect(capturedSignal?.aborted).toBe(false);
+
+    // Demoting to reader invalidates workspace operations, which must abort the export.
+    await act(async () => {
+      mocks.coordinator.canWrite = false;
+      mocks.coordinator.currentRole = 'reader';
+      mocks.coordinator.subscribeToRole.mock.calls[0][0]('reader');
+    });
+    expect(capturedSignal?.aborted).toBe(true);
+
+    archiveDeferred.reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+    await act(async () => {
+      await exportPromise;
+    });
+    expect(window.alert).not.toHaveBeenCalled();
+  });
+
+  it('clears a deleted system instruction ID from all sessions in memory, not just the active chat', async () => {
+    mocks.loadedInstructions = [{ id: 'inst-1', title: 'Concise', content: 'Be brief.' }];
+    mocks.loadedSessions = [
+      sessionFixture({
+        id: 'session-a',
+        title: 'Active',
+        config: chatConfig({ systemInstructionId: 'inst-1' })
+      }),
+      sessionFixture({
+        id: 'session-b',
+        title: 'Inactive',
+        config: chatConfig({ systemInstructionId: 'inst-1' })
+      })
+    ];
+
+    await renderApp();
+    await finishInitialization();
+    await drainInitialSaves();
+
+    await act(async () => {
+      mocks.configPanelProps!.onDeleteSystemInstruction('inst-1');
+    });
+    await flushMicrotasks();
+
+    const sidebarSessions = getSidebarProps().sessions;
+    expect(sidebarSessions.find(s => s.id === 'session-a')?.config.systemInstructionId).toBeUndefined();
+    expect(sidebarSessions.find(s => s.id === 'session-b')?.config.systemInstructionId).toBeUndefined();
   });
 });

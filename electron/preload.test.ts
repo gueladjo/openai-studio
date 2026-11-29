@@ -83,6 +83,22 @@ describe('Electron preload bridge contract', () => {
     );
   });
 
+  it('unsubscribes window-maximized-change listeners cleanly', () => {
+    const callback = vi.fn();
+    const unsubscribe = bridge.onMaximizedChange(callback);
+
+    expect(ipcRenderer.on).toHaveBeenCalledWith('window-maximized-change', expect.any(Function));
+    const registeredListener = ipcRenderer.on.mock.calls[0][1];
+    registeredListener({}, true);
+    expect(callback).toHaveBeenCalledWith(true);
+
+    unsubscribe();
+    expect(ipcRenderer.removeListener).toHaveBeenCalledWith(
+      'window-maximized-change',
+      registeredListener
+    );
+  });
+
   it('aborts a failed bridge write and leaves web mode without an Electron destination', async () => {
     const error = new Error('Chunk write failed.');
     ipcRenderer.invoke.mockResolvedValueOnce('write-2')

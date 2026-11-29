@@ -1,6 +1,8 @@
 import { Source, WebCitationSource } from '../types';
 
 const CLICKABLE_PROTOCOLS = new Set(['http:', 'https:']);
+export const MAX_SOURCE_TITLE_LENGTH = 4096;
+export const MAX_SOURCE_URL_LENGTH = 16 * 1024;
 
 const normalizeSourceUrl = (url?: string | null): string | null => {
   const trimmedUrl = url?.trim();
@@ -26,6 +28,12 @@ export const createSourceRecord = (
 ): WebCitationSource | null => {
   const normalizedUrl = normalizeSourceUrl(url);
   if (!normalizedUrl) return null;
+  if (normalizedUrl.length > MAX_SOURCE_URL_LENGTH) {
+    if (context) {
+      console.warn(`${context}: source URL exceeds ${MAX_SOURCE_URL_LENGTH} characters`);
+    }
+    return null;
+  }
 
   const parsedUrl = parseSourceUrl(normalizedUrl);
   if (!parsedUrl && context) {
@@ -36,7 +44,7 @@ export const createSourceRecord = (
 
   return {
     kind: 'web',
-    title: normalizedTitle || parsedUrl?.hostname || normalizedUrl,
+    title: (normalizedTitle || parsedUrl?.hostname || normalizedUrl).slice(0, MAX_SOURCE_TITLE_LENGTH),
     url: normalizedUrl
   };
 };

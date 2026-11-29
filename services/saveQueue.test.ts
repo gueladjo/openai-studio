@@ -137,4 +137,44 @@ describe('VersionedSaveQueue', () => {
     expect(queue.hasPendingChanges()).toBe(false);
     queue.dispose();
   });
+
+  it('suppresses callbacks and follow-up timers when disposed during an in-flight write', async () => {
+    let finishSuccess: (() => void) | undefined;
+    const persistSuccess = vi.fn(async () => {
+      await new Promise<void>(resolve => {
+        finishSuccess = resolve;
+      });
+    });
+    const successCase = createQueue(persistSuccess);
+    successCase.queue.markDirty('sessions', true);
+    const pendingSuccess = successCase.queue.flush();
+    await Promise.resolve();
+    successCase.queue.markDirty('sessions');
+    successCase.queue.dispose();
+    finishSuccess?.();
+    await pendingSuccess;
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(persistSuccess).toHaveBeenCalledTimes(1);
+    expect(successCase.onRecovered).not.toHaveBeenCalled();
+    expect(successCase.onFailure).not.toHaveBeenCalled();
+
+    let rejectWrite: ((error: Error) => void) | undefined;
+    const persistFailure = vi.fn(async () => {
+      await new Promise<void>((_resolve, reject) => {
+        rejectWrite = reject;
+      });
+    });
+    const failureCase = createQueue(persistFailure);
+    failureCase.queue.markDirty('sessions', true);
+    const pendingFailure = failureCase.queue.flush();
+    await Promise.resolve();
+    failureCase.queue.dispose();
+    rejectWrite?.(new Error('late failure'));
+    await pendingFailure;
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(persistFailure).toHaveBeenCalledTimes(1);
+    expect(failureCase.onFailure).not.toHaveBeenCalled();
+  });
 });

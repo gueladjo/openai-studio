@@ -4,6 +4,7 @@ import {
   getAttachmentFormat,
   getDataUrlByteLength,
   MAX_ATTACHMENT_BYTES,
+  MAX_ATTACHMENTS_PER_MESSAGE,
   validateAttachments
 } from './attachmentValidation';
 
@@ -93,5 +94,17 @@ describe('attachment validation', () => {
     expect(getDataUrlByteLength('data:text/plain;base64,SGVsbG8=')).toBe(5);
     expect(getDataUrlByteLength('data:text/plain,Hello%20world')).toBe(11);
     expect(() => getDataUrlByteLength('not-a-data-url')).toThrow('valid data URL');
+  });
+
+  it('enforces the per-message attachment count limit even for tiny files', () => {
+    const makeSmallFiles = (count: number) => Array.from({ length: count }, (_, index) => ({
+      name: `note-${index}.txt`,
+      type: 'text/plain',
+      size: 16
+    }));
+
+    expect(() => validateAttachments(makeSmallFiles(MAX_ATTACHMENTS_PER_MESSAGE))).not.toThrow();
+    expect(() => validateAttachments(makeSmallFiles(MAX_ATTACHMENTS_PER_MESSAGE + 1)))
+      .toThrow(`at most ${MAX_ATTACHMENTS_PER_MESSAGE} files`);
   });
 });

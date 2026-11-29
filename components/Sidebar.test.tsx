@@ -276,4 +276,57 @@ describe('Sidebar workspace merge controls', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(onCollapse).toHaveBeenCalledTimes(1);
   });
+
+  it('preserves focus inside the Settings dialog across parent re-renders', async () => {
+    await renderSidebar({ automaticBackupsSupported: true });
+    const keyInput = container.querySelector<HTMLInputElement>('input[type="password"]')!;
+    await act(async () => {
+      keyInput.focus();
+    });
+    expect(document.activeElement).toBe(keyInput);
+
+    // Re-render Sidebar with updated props (producing a fresh inline Dialog onClose).
+    container = await view.render(
+      <Sidebar
+        sessions={[sessionFixture({ id: 'chat-updated', title: 'Streaming chat' })]}
+        projects={[]}
+        currentSessionId="chat-updated"
+        onSelectSession={vi.fn()}
+        onNewSession={vi.fn()}
+        onDeleteSession={vi.fn()}
+        isDarkMode={true}
+        toggleTheme={() => undefined}
+        apiKey=""
+        onApiKeyChange={() => undefined}
+        onExportData={() => undefined}
+        onImportData={() => undefined}
+        onMergeData={() => undefined}
+        backupState={{
+          supported: true,
+          enabled: true,
+          destinationStatus: 'connected',
+          running: true,
+          backups: []
+        }}
+        onToggleAutomaticBackups={() => undefined}
+        onChooseBackupFolder={() => undefined}
+        onReconnectBackupFolder={() => undefined}
+        onRefreshManagedBackups={() => undefined}
+        onBackUpNow={() => undefined}
+        onRestoreManagedBackup={() => undefined}
+        onExportManagedBackup={() => undefined}
+        onDeleteManagedBackup={() => undefined}
+        undoWorkspaceAction={null}
+        onUndoWorkspaceMutation={() => undefined}
+      />
+    );
+
+    expect(document.activeElement).toBe(keyInput);
+
+    // Escape still closes the dialog using the latest callback.
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(container.querySelector('input[type="password"]')).toBeNull();
+  });
 });

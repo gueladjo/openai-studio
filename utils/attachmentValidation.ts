@@ -1,4 +1,5 @@
 export const MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024;
+export const MAX_ATTACHMENTS_PER_MESSAGE = 100;
 
 export interface AttachmentMetadata {
   name: string;
@@ -317,8 +318,16 @@ export const getAttachmentFormat = (
 };
 
 export const validateAttachments = (
-  attachments: readonly AttachmentMetadata[]
+  attachments: readonly AttachmentMetadata[],
+  options: { maxCount?: number } = {}
 ): AttachmentFormat[] => {
+  const maxCount = options.maxCount ?? MAX_ATTACHMENTS_PER_MESSAGE;
+  if (attachments.length > maxCount) {
+    throw new AttachmentValidationError(
+      `You can attach at most ${maxCount} files per message.`
+    );
+  }
+
   let totalBytes = 0;
 
   const formats = attachments.map(attachment => {

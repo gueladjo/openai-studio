@@ -9,7 +9,7 @@ export const createElectronBridgeMock = (
   close: vi.fn(),
   restoreFocusAfterDialog: vi.fn().mockResolvedValue(undefined),
   isMaximized: vi.fn().mockResolvedValue(false),
-  onMaximizedChange: vi.fn(),
+  onMaximizedChange: vi.fn(() => vi.fn()),
   writeClipboardText: vi.fn().mockResolvedValue(undefined),
   onCloseRequested: vi.fn(() => vi.fn()),
   confirmClose: vi.fn(),

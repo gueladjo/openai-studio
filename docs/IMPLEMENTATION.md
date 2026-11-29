@@ -173,7 +173,8 @@ NY, US. A cleared location is persisted as `null`. Code Interpreter requests an
 automatic container.
 
 Supported attachments are validated and normalized by
-`utils/attachmentValidation.ts`, including the 50 MiB per-attachment limit.
+`utils/attachmentValidation.ts`, including the 50 MiB per-attachment/combined
+limit and the 100-attachment per-message limit.
 The file extension selects the format. Image, PDF, and office formats reject a
 reported MIME type that does not match; text and code extensions accept any
 `text/*` type and fall back to `text/plain` for other reported types because
@@ -211,8 +212,9 @@ image URLs render only alt text. Web citation chips use a local globe icon
 rather than fetching third-party favicons.
 Generated files are cached into the shared local blob store when possible.
 Cached files remain downloadable without an API key. An uncached download
-requires the in-app key plus both remote container and file IDs. Cache failure
-must preserve the remote metadata and must not fail the completed response.
+requires either the Settings key or the compiled local environment key plus
+both remote container and file IDs. Cache failure must preserve the remote
+metadata and must not fail the completed response.
 
 The chat Export control downloads a Markdown transcript; it does not publish a
 link. The transcript contains message text and uses a placeholder for an
@@ -492,7 +494,7 @@ failure during draining remains a close error until cancellation, even when a
 batch operation handles the error internally. Retry can retry saves/backups;
 failed project work must be resolved after choosing Keep working.
 
-The operation registry owns response, title, archive-read, caching, and
+The operation registry owns response, title, archive-export, archive-read, caching, and
 workspace-mutation lifetimes. Session deletion and workspace replacement
 invalidate affected operations so late work cannot restore removed state.
 Destructive and workspace-wide changes pass through a serialized operation
@@ -542,7 +544,12 @@ preceding assistant turn has an OpenAI response ID, the next request sends
 eligible local transcript. If the API definitively reports that the previous
 response is inaccessible, generation may retry once without that ID using full
 local history. This recovery is never repeated for the same request and is not
-used for ambiguous validation errors.
+used for ambiguous validation errors. During full-history replay, the newest
+user turn's binary attachments remain strictly validated against the 50 MiB and
+100-attachment limits; persisted metadata-only attachments (without inline
+content or a local blob reference) and oldest historical turns' binary
+attachments that would exceed the 50 MiB combined request budget degrade to
+`[Attached Files: ...]` filename placeholders so long chats stay sendable.
 
 On GPT-5.6 and GPT-6, `promptCaching: false` sends
 `prompt_cache_options.mode: "explicit"` with no explicit breakpoints, disabling
@@ -578,6 +585,10 @@ resumed streams. Only supported fields are copied, including the optional
 cache-write lifetime breakdown. Unknown API fields are stripped at every usage
 level. Invalid required usage omits usage rather than losing the answer;
 invalid optional counters/breakdowns are omitted without inventing zeros.
+API-derived `incompleteReason`, `outputMessages` phases/bounds, `sources`,
+`generatedFiles`, `responseId`, `fileSearchCallCount`, and `thinkingDuration`
+are similarly normalized at the `services/openaiService.ts` boundary so
+additive or unbounded API metadata cannot fail strict session persistence.
 Persisted records and archive imports retain strict runtime validation.
 
 Every project request receives an explicit immutable `ResolvedProjectContext`
@@ -719,10 +730,10 @@ Refusal text is part of `content`; the retired
 but remain accepted on older records.
 
 `Session.projectId` is an optional reference into `Project[]`. Project records
-own inline instructions, normalized defaults without `systemInstructionId`,
-globally unique project/source IDs, fixed icon/capability enums,
-timestamps, and local source blob references. A project contains at most 40
-sources.
+own inline instructions, globally unique project/source IDs, fixed
+icon/capability enums, timestamps, and local source blob references (with no
+per-project chat defaults; legacy `defaultConfig` keys are accepted and dropped
+on read). A project contains at most 40 sources.
 
 Local schema v5 is the only supported persisted format and uses the strict
 color-free project shape. Earlier generation versions are rejected without
@@ -927,8 +938,10 @@ bypasses the grace period and still waits for a due backup.
 
 File System Access destinations persist a directory handle separately from the
 workspace. A `prompt` permission state requires an explicit Reconnect action.
-Browsers without the directory-picker capability do not use private application
-storage as a transfer folder.
+When `FileSystemFileHandle.move()` is unavailable, the copy-to-final fallback
+aborts failed final writes and removes the unverified target file on write or
+read-back failure. Browsers without the directory-picker capability do not use
+private application storage as a transfer folder.
 
 Electron keeps absolute destination paths in the main process. Renderer IPC
 accepts only validated managed filenames. Writes use a unique managed partial,
@@ -1108,7 +1121,7 @@ must change whenever these behaviors change.
 | New local generation is incomplete | Continue with the newest older complete generation as a unit. |
 | Archive validation, recovery creation, staging, or commit fails | Publish no partial restore or merge and preserve the prior valid undo point. |
 | Scheduled backup fails | Preserve existing valid backups, report the error, and retry later; close-time failure keeps Electron open. |
-| Managed backup write fails | Remove only the unique partial; never alter unrelated files. |
+| Managed backup write fails | Remove only the unique partial (and the target file if copy-to-final write or final read-back fails); never alter unrelated files. |
 
 ## Acceptance Criteria And Traceability
 
@@ -1127,7 +1140,7 @@ The following tests are the executable contracts for this specification:
 | Project home source/status/destructive UI, sidebar hierarchy/icons/search/staged key controls, and project chat breadcrumbs | [components/ProjectHome.test.tsx](../components/ProjectHome.test.tsx), [components/Sidebar.test.tsx](../components/Sidebar.test.tsx), and [components/ChatArea.test.tsx](../components/ChatArea.test.tsx) |
 | Model catalog defaults and picker order, saved-configuration upgrades and reasoning fallbacks, prompt-caching and Web Search option normalization, and the chat settings panel (prompt caching switch, Web Search disclosure, model-specific reasoning, inline instruction management) | [constants.test.ts](../constants.test.ts) and [components/ConfigPanel.test.tsx](../components/ConfigPanel.test.tsx) |
 | Attachment format/MIME/size validation, per-session draft isolation and restoration, chat-deletion confirmation, Markdown transcript export, citation URL safety, and atomic stream-state checkpoints | [utils/attachmentValidation.test.ts](../utils/attachmentValidation.test.ts), [utils/chatDrafts.test.ts](../utils/chatDrafts.test.ts), [utils/chatDeletion.test.ts](../utils/chatDeletion.test.ts), [utils/conversationExport.test.ts](../utils/conversationExport.test.ts), [utils/sourceUrls.test.ts](../utils/sourceUrls.test.ts), and [services/responseStreamState.test.ts](../services/responseStreamState.test.ts) |
-| Daily eligibility, destination read-back, close failure, corruption handling, and three-valid-file retention | [services/backupScheduler.test.ts](../services/backupScheduler.test.ts) |
+| Daily eligibility, destination read-back, fallback cleanup, close failure, corruption handling, and three-valid-file retention | [services/backupScheduler.test.ts](../services/backupScheduler.test.ts) and [services/backupDestination.test.ts](../services/backupDestination.test.ts) |
 | Save versioning, retry, flush, cross-tab coordination, operation ownership, and destructive serialization | [saveQueue.test.ts](../services/saveQueue.test.ts), [workspaceSync.test.ts](../services/workspaceSync.test.ts), [operationRegistry.test.ts](../services/operationRegistry.test.ts), and [serializedOperationQueue.test.ts](../services/serializedOperationQueue.test.ts) |
 | Electron navigation, window isolation, CSP, development-server verification, preload bridge contract, close coordination, managed IPC, streamed file publication, and partial cleanup | [urlPolicy.test.js](../electron/urlPolicy.test.js), [csp.test.js](../electron/csp.test.js), [devServer.test.js](../electron/devServer.test.js), [main.test.js](../electron/main.test.js), [preload.test.ts](../electron/preload.test.ts), and [backupFiles.test.js](../electron/backupFiles.test.js) |
 | Web/Electron base paths, HTML CSP, PWA navigation/manifest caching, and production secret exclusion | [buildPolicy.test.ts](../buildPolicy.test.ts) |

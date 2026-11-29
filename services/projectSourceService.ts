@@ -646,6 +646,7 @@ export class ProjectSourceService {
         }
       }
     }
+    if (!mutated) return state;
     return this.publish(next, persist);
   }
 }

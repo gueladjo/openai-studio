@@ -660,12 +660,14 @@ describe('OpenAI request contracts', () => {
         {
           name: 'diagram.png',
           type: 'image/png',
-          size: 1
+          size: 1,
+          localBlob: { sha256: 'a'.repeat(64), byteSize: 1, mimeType: 'image/png' }
         },
         {
           name: 'report.pdf',
           type: 'application/pdf',
-          size: 1
+          size: 1,
+          localBlob: { sha256: 'b'.repeat(64), byteSize: 1, mimeType: 'application/pdf' }
         }
       ]
     };
@@ -1146,9 +1148,10 @@ describe('generateChatTitle cancellation', () => {
   });
 
   it('propagates cancellation instead of returning a stale fallback title', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const abortError = new Error('Request aborted.');
     abortError.name = 'AbortError';
-    createResponseMock.mockRejectedValue(abortError);
+    createResponseMock.mockRejectedValueOnce(abortError);
     const controller = new AbortController();
     controller.abort();
 
@@ -1157,6 +1160,16 @@ describe('generateChatTitle cancellation', () => {
       'title-key',
       { signal: controller.signal }
     )).rejects.toBe(abortError);
+
+    const sdkAbortError = new APIUserAbortError();
+    createResponseMock.mockRejectedValueOnce(sdkAbortError);
+    await expect(generateChatTitle(
+      'A long first message',
+      'title-key',
+      { signal: controller.signal }
+    )).rejects.toBe(sdkAbortError);
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
   });
 });
 
@@ -1606,7 +1619,12 @@ describe('generateResponse conversation history', () => {
       attachments: [{
         name: 'oversized.pdf',
         type: 'application/pdf',
-        size: MAX_ATTACHMENT_BYTES
+        size: MAX_ATTACHMENT_BYTES,
+        localBlob: {
+          sha256: 'c'.repeat(64),
+          byteSize: MAX_ATTACHMENT_BYTES,
+          mimeType: 'application/pdf'
+        }
       }]
     };
 
@@ -1622,14 +1640,52 @@ describe('generateResponse conversation history', () => {
     expect(createResponseMock).not.toHaveBeenCalled();
   });
 
-  it('enforces the combined attachment limit across full-history messages', async () => {
+  it('rejects combined attachments at or above 50 MB on the newest turn', async () => {
+    const resolveAttachmentContent = vi.fn();
+    const oversizedTurn: Message = {
+      ...userMessage,
+      attachments: [
+        {
+          name: 'first.pdf',
+          type: 'application/pdf',
+          size: 30 * 1024 * 1024,
+          localBlob: { sha256: 'a'.repeat(64), byteSize: 30 * 1024 * 1024, mimeType: 'application/pdf' }
+        },
+        {
+          name: 'second.pdf',
+          type: 'application/pdf',
+          size: 20 * 1024 * 1024,
+          localBlob: { sha256: 'b'.repeat(64), byteSize: 20 * 1024 * 1024, mimeType: 'application/pdf' }
+        }
+      ]
+    };
+
+    await expect(generateResponse(
+      [oversizedTurn],
+      DEFAULT_CONFIG,
+      'history-key',
+      undefined,
+      { resolveAttachmentContent }
+    )).rejects.toThrow('smaller than 50 MB combined');
+
+    expect(resolveAttachmentContent).not.toHaveBeenCalled();
+    expect(createResponseMock).not.toHaveBeenCalled();
+  });
+
+  it('degrades oldest historical binary attachments to filename placeholders when full-history replay reaches 50 MB', async () => {
+    mockCompletedStream();
+    const resolveAttachmentContent = vi.fn(async attachment => (
+      `data:application/pdf;base64,${btoa(attachment.name)}`
+    ));
     const messages: Message[] = [
       {
         ...userMessage,
+        id: 'user-1',
         attachments: [{
           name: 'first.pdf',
           type: 'application/pdf',
-          size: 30 * 1024 * 1024
+          size: 30 * 1024 * 1024,
+          localBlob: { sha256: 'a'.repeat(64), byteSize: 30 * 1024 * 1024, mimeType: 'application/pdf' }
         }]
       },
       {
@@ -1646,20 +1702,282 @@ describe('generateResponse conversation history', () => {
         attachments: [{
           name: 'second.pdf',
           type: 'application/pdf',
-          size: 20 * 1024 * 1024
+          size: 20 * 1024 * 1024,
+          localBlob: { sha256: 'b'.repeat(64), byteSize: 20 * 1024 * 1024, mimeType: 'application/pdf' }
         }]
       }
     ];
 
-    await expect(generateResponse(
+    await generateResponse(
       messages,
       DEFAULT_CONFIG,
       'history-key',
       undefined,
-      { resolveAttachmentContent: vi.fn() }
-    )).rejects.toThrow('smaller than 50 MB combined');
+      { resolveAttachmentContent }
+    );
 
-    expect(createResponseMock).not.toHaveBeenCalled();
+    expect(resolveAttachmentContent.mock.calls.map(([attachment]) => attachment.name))
+      .toEqual(['second.pdf']);
+    expect(createResponseMock.mock.calls[0][0].input).toEqual([
+      { role: 'user', content: 'Solve this problem.\n\n[Attached Files: first.pdf]' },
+      { role: 'assistant', content: 'First answer.' },
+      {
+        role: 'user',
+        content: [
+          { type: 'input_text', text: 'Continue.' },
+          {
+            type: 'input_file',
+            filename: 'second.pdf',
+            file_data: `data:application/pdf;base64,${btoa('second.pdf')}`
+          }
+        ]
+      }
+    ]);
+  });
+
+  it('replays persisted metadata-only attachments and localBlob attachments without size cleanly on direct send and previous_response_id fallback', async () => {
+    const staleResponseError = Object.assign(
+      new Error("Previous response with id 'resp-expired' not found."),
+      {
+        status: 404,
+        code: 'previous_response_not_found',
+        param: 'previous_response_id',
+        type: 'invalid_request_error'
+      }
+    );
+    createResponseMock
+      .mockRejectedValueOnce(staleResponseError)
+      .mockResolvedValueOnce(createStream([{
+        type: 'response.completed',
+        sequence_number: 1,
+        response: createCompletedResponse([messageOutput])
+      }]));
+    const resolveAttachmentContent = vi.fn(async attachment => (
+      `data:text/plain;base64,${btoa(attachment.name)}`
+    ));
+    const messages: Message[] = [
+      {
+        ...userMessage,
+        id: 'user-1',
+        attachments: [
+          { name: 'metadata-only.txt', type: 'text/plain' },
+          { name: 'dx12user.settings', type: 'application/octet-stream', size: 19 },
+          { name: 'legacy-photo.png', type: 'image/png' },
+          {
+            name: 'stored-without-size.txt',
+            type: 'text/plain',
+            localBlob: { sha256: 'd'.repeat(64), byteSize: 23, mimeType: 'text/plain' }
+          }
+        ]
+      },
+      {
+        id: 'assistant-1',
+        role: 'assistant',
+        content: 'Earlier answer.',
+        status: 'complete',
+        openaiResponseId: 'resp-expired',
+        timestamp: 2
+      },
+      {
+        id: 'user-2',
+        role: 'user',
+        content: 'Follow up.',
+        timestamp: 3
+      }
+    ];
+
+    await generateResponse(
+      messages,
+      DEFAULT_CONFIG,
+      'history-key',
+      undefined,
+      { resolveAttachmentContent }
+    );
+
+    expect(createResponseMock).toHaveBeenCalledTimes(2);
+    expect(resolveAttachmentContent.mock.calls.map(([attachment]) => attachment.name))
+      .toEqual(['stored-without-size.txt']);
+    expect(createResponseMock.mock.calls[1][0].input).toEqual([
+      {
+        role: 'user',
+        content: [
+          { type: 'input_text', text: 'Solve this problem.' },
+          {
+            type: 'input_file',
+            filename: 'stored-without-size.txt',
+            file_data: `data:text/plain;base64,${btoa('stored-without-size.txt')}`
+          },
+          {
+            type: 'input_text',
+            text: '\n\n[Attached Files: metadata-only.txt, dx12user.settings, legacy-photo.png]'
+          }
+        ]
+      },
+      { role: 'assistant', content: 'Earlier answer.' },
+      { role: 'user', content: 'Follow up.' }
+    ]);
+  });
+
+  it('normalizes additive or oversized API response metadata so persisted sessions pass strict schema validation', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const onTextDelta = vi.fn();
+    const oversizedOutputItems: OpenAIResponse['output'] = [
+      ...Array.from({ length: 1_005 }, (_, index) => ({
+        id: `msg-${index}`,
+        type: 'message',
+        role: 'assistant',
+        status: 'completed',
+        phase: index === 0 ? 'future_phase' : 'final_answer',
+        content: [{
+          type: 'output_text',
+          text: index === 0 ? 'Answer part.' : '',
+          annotations: index === 0
+            ? [
+                {
+                  type: 'url_citation',
+                  title: 'T'.repeat(5000),
+                  url: 'https://docs.example.com/valid',
+                  start_index: 0,
+                  end_index: 6
+                },
+                {
+                  type: 'url_citation',
+                  title: 'Too long URL',
+                  url: `https://docs.example.com/${'u'.repeat(17_000)}`,
+                  start_index: 6,
+                  end_index: 12
+                },
+                {
+                  type: 'file_citation',
+                  file_id: '',
+                  filename: 'missing-id.txt'
+                },
+                {
+                  type: 'file_citation',
+                  file_id: 'f'.repeat(600),
+                  filename: 'oversized-id.txt'
+                },
+                {
+                  type: 'file_citation',
+                  file_id: 'file-valid',
+                  filename: '   '
+                },
+                {
+                  type: 'container_file_citation',
+                  file_id: 'c'.repeat(600),
+                  container_id: 'cntr-1',
+                  filename: 'bad.csv',
+                  start_index: 0,
+                  end_index: 0
+                },
+                {
+                  type: 'container_file_citation',
+                  file_id: 'file-gen-1',
+                  container_id: 'cntr-1',
+                  filename: `${'dir/'.repeat(1200)}report.csv`,
+                  start_index: 0,
+                  end_index: 0
+                }
+              ]
+            : [],
+          logprobs: []
+        }]
+      })),
+      ...Array.from({ length: 1_005 }, (_, index) => ({
+        id: `fs-${index}`,
+        type: 'file_search_call',
+        status: 'completed',
+        queries: []
+      }))
+    ] as unknown as OpenAIResponse['output'];
+
+    createResponseMock.mockResolvedValue(createStream([
+      {
+        type: 'response.output_item.added',
+        output_index: 0,
+        sequence_number: 1,
+        item: {
+          id: 'msg-0',
+          type: 'message',
+          role: 'assistant',
+          status: 'in_progress',
+          phase: 'future_phase',
+          content: []
+        }
+      } as unknown as OpenAIResponsesStreamEvent,
+      {
+        type: 'response.output_text.delta',
+        item_id: 'msg-0',
+        output_index: 0,
+        content_index: 0,
+        sequence_number: 2,
+        delta: 'Answer part.',
+        logprobs: []
+      },
+      {
+        type: 'response.incomplete',
+        sequence_number: 3,
+        response: {
+          ...createCompletedResponse(oversizedOutputItems),
+          id: 'r'.repeat(600),
+          incomplete_details: { reason: 'future_incomplete_reason' }
+        } as unknown as OpenAIResponse
+      }
+    ]));
+
+    const result = await generateResponse(
+      [userMessage],
+      DEFAULT_CONFIG,
+      'schema-key',
+      undefined,
+      { onTextDelta }
+    );
+
+    expect(onTextDelta).toHaveBeenCalledWith('Answer part.', 0, undefined);
+    expect(result.status).toBe('incomplete');
+    expect(result.incompleteReason).toBeUndefined();
+    expect(result.outputMessages).toBeUndefined();
+    expect(result.responseId).toBeUndefined();
+    expect(result.fileSearchCallCount).toBe(1_000);
+    expect(result.sources).toEqual([
+      {
+        kind: 'file',
+        filename: 'file-valid',
+        fileId: 'file-valid'
+      },
+      {
+        kind: 'web',
+        title: 'T'.repeat(4096),
+        url: 'https://docs.example.com/valid'
+      }
+    ]);
+    expect(result.generatedFiles).toEqual([
+      expect.objectContaining({
+        fileId: 'file-gen-1',
+        containerId: 'cntr-1',
+        displayName: 'report.csv',
+        mimeType: 'text/csv'
+      })
+    ]);
+    expect(result.generatedFiles![0].filename.length).toBeLessThanOrEqual(4096);
+    expect(() => parseStoredSessions([sessionFixture({
+      messages: [{
+        id: 'assistant-normalized',
+        role: 'assistant',
+        content: result.content,
+        outputMessages: result.outputMessages,
+        status: result.status,
+        incompleteReason: result.incompleteReason,
+        openaiResponseId: result.responseId,
+        sources: result.sources,
+        generatedFiles: result.generatedFiles,
+        thinkingDuration: result.thinkingDuration,
+        fileSearchCallCount: result.fileSearchCallCount,
+        modelName: 'GPT-6.2 Astra',
+        timestamp: 2
+      }]
+    })])).not.toThrow();
+    warn.mockRestore();
   });
 
   it('keeps stopped partial assistant output in local history', async () => {

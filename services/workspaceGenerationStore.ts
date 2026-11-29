@@ -497,11 +497,17 @@ export class WorkspaceGenerationStore {
       value => parseProjectRemoteState(value, projects)
     );
 
-    validateWorkspaceReferences({ sessions, settings, instructions, projects });
+    const validatedSessions = parseStoredSessions(sessions);
+    validateWorkspaceReferences({
+      sessions: validatedSessions,
+      settings,
+      instructions,
+      projects
+    });
     const declaredBlobs = new Map(
       manifest.blobs.map(reference => [reference.sha256, reference])
     );
-    const referencedBlobs = collectLocalBlobReferences(sessions, projects);
+    const referencedBlobs = collectLocalBlobReferences(validatedSessions, projects);
     if (declaredBlobs.size !== referencedBlobs.size) {
       throw new WorkspaceGenerationError(
         'The workspace manifest blob list does not match workspace references.'
@@ -530,7 +536,7 @@ export class WorkspaceGenerationStore {
     return {
       manifest,
       slot,
-      sessions,
+      sessions: validatedSessions,
       settings,
       instructions,
       projects,

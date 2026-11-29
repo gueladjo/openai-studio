@@ -44,8 +44,18 @@ import {
 import {
   getAttachmentFormat,
   getDataUrlByteLength,
+  MAX_ATTACHMENT_BYTES,
+  MAX_ATTACHMENTS_PER_MESSAGE,
   validateAttachments
 } from '../utils/attachmentValidation';
+import {
+  MAX_API_IDENTIFIER_LENGTH,
+  MAX_DURATION_MS,
+  MAX_GENERATED_FILES_PER_MESSAGE,
+  MAX_OUTPUT_MESSAGES_PER_MESSAGE,
+  MAX_SHORT_TEXT_LENGTH,
+  MAX_SOURCES_PER_MESSAGE
+} from './workspaceSchema';
 
 const MAX_CHAT_TITLE_LENGTH = 60;
 const TITLE_GENERATION_INSTRUCTIONS = (
@@ -268,22 +278,44 @@ const getGeneratedFileMimeType = (filename: string): string | undefined => {
   return GENERATED_FILE_MIME_TYPES[extension];
 };
 
+const normalizeApiIdentifier = (value: unknown): string | undefined => {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > MAX_API_IDENTIFIER_LENGTH) return undefined;
+  return trimmed;
+};
+
+const normalizeAssistantPhase = (value: unknown): AssistantPhase | undefined => (
+  value === 'commentary' || value === 'final_answer' ? value : undefined
+);
+
+const normalizeIncompleteReason = (value: unknown): ResponseIncompleteReason | undefined => (
+  value === 'max_output_tokens' || value === 'content_filter' ? value : undefined
+);
+
+const normalizeThinkingDuration = (value: number): number => {
+  if (!Number.isFinite(value) || value < 0) return 0;
+  return Math.min(value, MAX_DURATION_MS);
+};
+
 const mapContainerFileCitationToGeneratedFile = (
   annotation: OpenAIResponseContainerFileCitationCandidate
 ): GeneratedFile | null => {
-  const fileId = getLegacyStringProperty(annotation, 'file_id');
-  const containerId = getLegacyStringProperty(annotation, 'container_id');
+  const fileId = normalizeApiIdentifier(getLegacyStringProperty(annotation, 'file_id'));
+  const containerId = normalizeApiIdentifier(getLegacyStringProperty(annotation, 'container_id'));
 
   if (!fileId || !containerId) return null;
 
-  const filename = getLegacyStringProperty(annotation, 'filename') || fileId;
-  const mimeType = getGeneratedFileMimeType(filename);
+  const rawFilename = getLegacyStringProperty(annotation, 'filename') || fileId;
+  const filename = rawFilename.slice(0, MAX_SHORT_TEXT_LENGTH);
+  const displayName = getGeneratedFileDisplayName(rawFilename).slice(0, MAX_SHORT_TEXT_LENGTH);
+  const mimeType = getGeneratedFileMimeType(rawFilename);
 
   return {
     filename,
     fileId,
     containerId,
-    displayName: getGeneratedFileDisplayName(filename),
+    displayName,
     ...(mimeType ? { mimeType } : {})
   };
 };
@@ -293,7 +325,8 @@ const addGeneratedFile = (
   seenGeneratedFileKeys: Set<string>,
   generatedFile: GeneratedFile
 ): void => {
-  const generatedFileKey = `${generatedFile.containerId}:${generatedFile.fileId}`;
+  if (generatedFiles.length >= MAX_GENERATED_FILES_PER_MESSAGE) return;
+  const generatedFileKey = `${generatedFile.containerId}\u0000${generatedFile.fileId}`;
 
   if (seenGeneratedFileKeys.has(generatedFileKey)) return;
 
@@ -406,6 +439,8 @@ const mapSources = (sources: OpenAIResponseSource[] = []): Source[] => {
   const mappedSources: Source[] = [];
 
   sources.forEach((source, index) => {
+    if (mappedSources.length >= MAX_SOURCES_PER_MESSAGE) return;
+
     const sourceRecord = createSourceRecord(
       source.title,
       source.uri || source.url,
@@ -448,6 +483,9 @@ const extractMarkdownLinkCitations = (
     let citationNumber = sourceIndexByUrl.get(sourceKey);
 
     if (!citationNumber) {
+      if (extractedSources.length >= MAX_SOURCES_PER_MESSAGE) {
+        continue;
+      }
       extractedSources.push(extractedSource);
       citationNumber = extractedSources.length;
       sourceIndexByUrl.set(sourceKey, citationNumber);
@@ -483,17 +521,20 @@ const addFileCitationSources = (
     ))
   );
   annotations.forEach(annotation => {
-    if (!isFileCitationAnnotation(annotation) || knownFileIds.has(annotation.file_id)) {
+    if (!isFileCitationAnnotation(annotation)) return;
+    const fileId = normalizeApiIdentifier(annotation.file_id);
+    if (!fileId || knownFileIds.has(fileId) || registry.sources.length >= MAX_SOURCES_PER_MESSAGE) {
       return;
     }
-    knownFileIds.add(annotation.file_id);
+    const filename = annotation.filename.trim().slice(0, MAX_SHORT_TEXT_LENGTH) || fileId;
+    knownFileIds.add(fileId);
     registry.sources.push({
       kind: 'file',
-      filename: annotation.filename,
-      fileId: annotation.file_id,
-      ...(registry.projectSourceIdByFileId?.[annotation.file_id]
+      filename,
+      fileId,
+      ...(registry.projectSourceIdByFileId?.[fileId]
         ? {
-            projectSourceId: registry.projectSourceIdByFileId[annotation.file_id]
+            projectSourceId: registry.projectSourceIdByFileId[fileId]
           }
         : {})
     });
@@ -531,6 +572,8 @@ const getOrAddCitationSource = (
       source
     };
   }
+
+  if (registry.sources.length >= MAX_SOURCES_PER_MESSAGE) return null;
 
   registry.sources.push(source);
   const citationNumber = registry.sources.length;
@@ -782,15 +825,22 @@ const mapMessageToResponseInput = (message: Message): OpenAIResponsesInput[] => 
     }));
   }
 
-  const images = message.attachments?.filter(attachment => (
-    getAttachmentFormat(attachment.name, attachment.type).kind === 'image' &&
-    attachment.content
-  )) || [];
-  const otherAttachments = message.attachments?.filter(attachment => (
-    getAttachmentFormat(attachment.name, attachment.type).kind === 'file'
-  )) || [];
-  const fileAttachments = otherAttachments.filter(a => a.content);
-  const filenameFallbackAttachments = otherAttachments.filter(a => !a.content);
+  const images: FileAttachment[] = [];
+  const fileAttachments: FileAttachment[] = [];
+  const filenameFallbackAttachments: FileAttachment[] = [];
+
+  for (const attachment of message.attachments || []) {
+    if (!attachment.content) {
+      filenameFallbackAttachments.push(attachment);
+      continue;
+    }
+
+    if (getAttachmentFormat(attachment.name, attachment.type).kind === 'image') {
+      images.push(attachment);
+    } else {
+      fileAttachments.push(attachment);
+    }
+  }
 
   if (images.length === 0 && fileAttachments.length === 0) {
     return [{
@@ -834,6 +884,10 @@ const mapMessageToResponseInput = (message: Message): OpenAIResponsesInput[] => 
   }];
 };
 
+const hasBinaryAttachmentPayload = (attachment: FileAttachment): boolean => (
+  Boolean(attachment.content || attachment.localBlob)
+);
+
 const resolveMessageAttachmentContent = async (
   message: Message,
   resolver?: (attachment: FileAttachment) => Promise<string | undefined>
@@ -842,10 +896,13 @@ const resolveMessageAttachmentContent = async (
 
   return {
     ...message,
-    attachments: await Promise.all(message.attachments.map(async attachment => ({
-      ...attachment,
-      content: attachment.content || await resolver(attachment)
-    })))
+    attachments: await Promise.all(message.attachments.map(async attachment => {
+      if (attachment.content || !attachment.localBlob) return attachment;
+      return {
+        ...attachment,
+        content: await resolver(attachment)
+      };
+    }))
   };
 };
 
@@ -870,26 +927,109 @@ const getReplayableMessages = (messages: Message[]): Message[] => (
   })
 );
 
-const validateMessageAttachments = (messages: Message[]): void => {
-  validateAttachments(messages.flatMap(message => (
-    message.attachments?.map(attachment => {
-      const size = attachment.content
-        ? getDataUrlByteLength(attachment.content)
-        : attachment.size;
+const stripBinaryAttachmentPayload = (attachment: FileAttachment): FileAttachment => {
+  if (!attachment.content && !attachment.localBlob) return attachment;
+  const { content: _content, localBlob: _localBlob, ...metadataOnly } = attachment;
+  return metadataOnly;
+};
 
-      if (size === undefined) {
-        throw new Error(
-          `Attachment "${attachment.name}" is missing size metadata. Remove or replace it before retrying.`
-        );
-      }
+const prepareReplayableMessageAttachments = (messages: Message[]): Message[] => {
+  if (messages.length === 0) return messages;
 
-      return {
+  const latestIndex = messages.length - 1;
+  const latestMessage = messages[latestIndex];
+  const latestAttachments = latestMessage.attachments || [];
+  if (latestAttachments.length > MAX_ATTACHMENTS_PER_MESSAGE) {
+    validateAttachments(
+      latestAttachments.map(attachment => ({
         name: attachment.name,
         type: attachment.type,
-        size
-      };
-    }) || []
-  )));
+        size: attachment.size ?? attachment.localBlob?.byteSize ?? 0
+      }))
+    );
+  }
+
+  let usedBytes = 0;
+  const latestBinaryAttachments = latestAttachments.flatMap(attachment => {
+    if (!hasBinaryAttachmentPayload(attachment)) return [];
+
+    const size = attachment.content
+      ? getDataUrlByteLength(attachment.content)
+      : (attachment.size ?? attachment.localBlob?.byteSize);
+
+    if (size === undefined) {
+      throw new Error(
+        `Attachment "${attachment.name}" is missing size metadata. Remove or replace it before retrying.`
+      );
+    }
+
+    usedBytes += size;
+    return [{
+      name: attachment.name,
+      type: attachment.type,
+      size
+    }];
+  });
+  validateAttachments(latestBinaryAttachments);
+
+  const prepared = messages.slice();
+  let historicalBudgetExhausted = false;
+
+  for (let index = latestIndex - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    const attachments = message.attachments;
+    if (!attachments?.length) continue;
+
+    if (historicalBudgetExhausted) {
+      const degraded = attachments.map(stripBinaryAttachmentPayload);
+      if (degraded.some((item, i) => item !== attachments[i])) {
+        prepared[index] = { ...message, attachments: degraded };
+      }
+      continue;
+    }
+
+    let turnBinaryBytes = 0;
+    let changedAttachment = false;
+    const checkedAttachments = attachments.map(attachment => {
+      if (!hasBinaryAttachmentPayload(attachment)) return attachment;
+
+      try {
+        const size = attachment.content
+          ? getDataUrlByteLength(attachment.content)
+          : (attachment.size ?? attachment.localBlob?.byteSize);
+        if (size === undefined) {
+          changedAttachment = true;
+          return stripBinaryAttachmentPayload(attachment);
+        }
+        validateAttachments([{
+          name: attachment.name,
+          type: attachment.type,
+          size
+        }]);
+        turnBinaryBytes += size;
+        return attachment;
+      } catch {
+        changedAttachment = true;
+        return stripBinaryAttachmentPayload(attachment);
+      }
+    });
+
+    if (turnBinaryBytes > 0 && usedBytes + turnBinaryBytes >= MAX_ATTACHMENT_BYTES) {
+      historicalBudgetExhausted = true;
+      const degraded = checkedAttachments.map(stripBinaryAttachmentPayload);
+      if (degraded.some((item, i) => item !== attachments[i])) {
+        prepared[index] = { ...message, attachments: degraded };
+      }
+      continue;
+    }
+
+    usedBytes += turnBinaryBytes;
+    if (changedAttachment) {
+      prepared[index] = { ...message, attachments: checkedAttachments };
+    }
+  }
+
+  return prepared;
 };
 
 const getPreviousResponseId = (messages: Message[]): string | undefined => {
@@ -944,10 +1084,11 @@ const parseGenerateResponse = (
     for (const item of responseOutput) {
       if (item.type === 'message') {
         const messageContent = getResponseOutputMessageContent(item, citationRegistry);
+        const phase = normalizeAssistantPhase(item.phase);
         content = appendMarkdownSection(content, messageContent);
         outputMessages.push({
           content: messageContent,
-          ...(item.phase ? { phase: item.phase } : {})
+          ...(phase ? { phase } : {})
         });
       } else if (isReasoningResponseItem(item)) {
         thinking = appendMarkdownSection(thinking, getReasoningSummaryText(item));
@@ -984,18 +1125,24 @@ const parseGenerateResponse = (
     sources = mapSources(rawSources);
   }
 
+  const retainedOutputMessages = (
+    outputMessages.length > 0 && outputMessages.length <= MAX_OUTPUT_MESSAGES_PER_MESSAGE
+      ? outputMessages
+      : undefined
+  );
+
   if (sources.length === 0 && !normalizedConfig.tools.webSearch) {
-    if (outputMessages.length > 0) {
+    if (retainedOutputMessages) {
       const extractedSources: Source[] = [];
       const sourceIndexByUrl = new Map<string, number>();
-      outputMessages.forEach(output => {
+      retainedOutputMessages.forEach(output => {
         output.content = extractMarkdownLinkCitations(
           output.content,
           extractedSources,
           sourceIndexByUrl
         ).content;
       });
-      content = outputMessages.reduce(
+      content = retainedOutputMessages.reduce(
         (combined, output) => appendMarkdownSection(combined, output.content),
         ''
       );
@@ -1007,21 +1154,27 @@ const parseGenerateResponse = (
     }
   }
 
+  const boundedSources = sources.slice(0, MAX_SOURCES_PER_MESSAGE);
+  const boundedFileSearchCallCount = Math.min(
+    fileSearchCallCount,
+    MAX_SOURCES_PER_MESSAGE
+  );
+
   return {
     content,
-    outputMessages: outputMessages.length > 0 ? outputMessages : undefined,
+    outputMessages: retainedOutputMessages,
     thinking: thinking || streamState.thinking,
     status: streamState.terminalStatus,
     incompleteReason: streamState.terminalStatus === 'incomplete'
-      ? response.incomplete_details?.reason
+      ? normalizeIncompleteReason(response.incomplete_details?.reason)
       : undefined,
-    sources,
+    sources: boundedSources,
     generatedFiles: generatedFiles.length > 0 ? generatedFiles : undefined,
-    thinkingDuration,
-    responseId: response.id,
+    thinkingDuration: normalizeThinkingDuration(thinkingDuration),
+    responseId: normalizeApiIdentifier(response.id),
     usage: normalizeResponseUsage(response.usage),
     promptCacheDiagnostics: normalizePromptCacheDiagnostics(response.prompt_cache_diagnostics),
-    ...(fileSearchCallCount > 0 ? { fileSearchCallCount } : {})
+    ...(boundedFileSearchCallCount > 0 ? { fileSearchCallCount: boundedFileSearchCallCount } : {})
   };
 };
 
@@ -1373,8 +1526,8 @@ export const generateResponse = async (
   const buildApiInput = async (
     inputMessages: Message[]
   ): Promise<OpenAIResponsesInput[]> => {
-    validateMessageAttachments(inputMessages);
-    const resolvedMessages = await Promise.all(inputMessages.map(getResolvedMessage));
+    const budgetedMessages = prepareReplayableMessageAttachments(inputMessages);
+    const resolvedMessages = await Promise.all(budgetedMessages.map(getResolvedMessage));
     return resolvedMessages.flatMap(mapMessageToResponseInput);
   };
   const apiInput = await buildApiInput(
@@ -1637,7 +1790,7 @@ export const generateResponse = async (
           event.type === 'response.output_item.added' &&
           event.item.type === 'message'
         ) {
-          outputPhases.set(event.output_index, event.item.phase || undefined);
+          outputPhases.set(event.output_index, normalizeAssistantPhase(event.item.phase));
         } else if (event.type === 'response.reasoning_summary_text.delta') {
           const summaryPart = `${event.output_index}:${event.summary_index}`;
           const separator = streamedThinking && activeReasoningSummaryPart !== summaryPart
@@ -1866,7 +2019,7 @@ export const generateChatTitle = async (
 
     return normalizeChatTitle(title) || 'New Chat';
   } catch (error) {
-    if (error instanceof Error && error.name === 'AbortError') {
+    if (isAbortRejection(error)) {
       throw error;
     }
     console.warn('Failed to generate title:', error);

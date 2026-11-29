@@ -160,6 +160,7 @@ interface PortableBackupFileHandle {
   createWritable(): Promise<{
     write(data: Blob): Promise<void>;
     close(): Promise<void>;
+    abort?(): Promise<void>;
   }>;
 }
 
@@ -330,7 +331,11 @@ function App() {
     );
   }
   const [projectActionError, setProjectActionError] = useState<string | null>(null);
-  const skipNextRemoteStateEffectSaveRef = useRef(false);
+  const syncedSessionsRef = useRef<Session[] | null>(null);
+  const syncedInstructionsRef = useRef<SystemInstruction[] | null>(null);
+  const syncedProjectsRef = useRef<Project[] | null>(null);
+  const syncedRemoteStateRef = useRef<ProjectRemoteState | null>(null);
+  const syncedSettingsRef = useRef<AppSettings | null>(null);
   const settingsRef = useRef<AppSettings>({
     theme: 'dark',
     apiKey: ''
@@ -394,7 +399,7 @@ function App() {
     alreadyPersisted: boolean
   ): void => {
     projectRemoteStateRef.current = next;
-    if (alreadyPersisted) skipNextRemoteStateEffectSaveRef.current = true;
+    if (alreadyPersisted) syncedRemoteStateRef.current = next;
     setProjectRemoteState(next);
   }, []);
 
@@ -426,7 +431,6 @@ function App() {
   }, []);
 
   const forceImmediateSessionSaveRef = useRef(false);
-  const skipNextSessionEffectSaveRef = useRef(false);
 
   const handleRevisionConflict = useCallback(async (
     handle: FileSystemDirectoryHandle,
@@ -669,7 +673,7 @@ function App() {
     if (!changed) return;
 
     forceImmediateSessionSaveRef.current = false;
-    skipNextSessionEffectSaveRef.current = true;
+    syncedSessionsRef.current = next;
     updateSessionsState(next);
     scheduleSave('sessions', true);
   }, [scheduleSave, updateSessionsState]);
@@ -870,30 +874,42 @@ function App() {
       ? loadedSettings.lastActiveSessionId
       : cleanedSessions[0]?.id || null;
 
-    if (!isStillCurrent()) throw createOperationAbortError();
-    setDraftWorkspaceEpoch(epoch => epoch + 1);
-    revokeAttachmentPreviewUrls(sessionsRef.current);
-    systemInstructionsRef.current = nextInstructions;
-    settingsRef.current = {
+    const nextSettings: AppSettings = {
       theme: loadedSettings?.theme === 'light' ? 'light' : 'dark',
       apiKey: loadedSettings?.apiKey || '',
       lastActiveSessionId: nextCurrentSessionId || undefined
     };
-    forceImmediateSessionSaveRef.current = (
+    const sessionsNeedPersistence = (
       role === 'writer' && cleanedSessions !== loadedSessions
     );
+    const hasDanglingActiveSessionId = Boolean(
+      loadedSettings?.lastActiveSessionId &&
+      nextCurrentSessionId !== loadedSettings.lastActiveSessionId
+    );
+    const settingsNeedPersistence = role === 'writer' && hasDanglingActiveSessionId;
+
+    if (!isStillCurrent()) throw createOperationAbortError();
+    setDraftWorkspaceEpoch(epoch => epoch + 1);
+    revokeAttachmentPreviewUrls(sessionsRef.current);
+    systemInstructionsRef.current = nextInstructions;
+    settingsRef.current = nextSettings;
+    syncedSessionsRef.current = sessionsNeedPersistence ? null : cleanedSessions;
+    syncedInstructionsRef.current = nextInstructions;
+    syncedProjectsRef.current = loadedProjects;
+    syncedSettingsRef.current = settingsNeedPersistence ? null : nextSettings;
+    forceImmediateSessionSaveRef.current = sessionsNeedPersistence;
 
     updateSessionsState(cleanedSessions);
     setSystemInstructions(nextInstructions);
     updateProjectsState(loadedProjects);
-    commitProjectRemoteState(loadedProjectRemoteState, false);
+    commitProjectRemoteState(loadedProjectRemoteState, true);
     setSelectedProjectId(current => (
       current && loadedProjects.some(project => project.id === current)
         ? current
         : null
     ));
-    setIsDarkMode(loadedSettings ? loadedSettings.theme === 'dark' : true);
-    setApiKey(loadedSettings?.apiKey || '');
+    setIsDarkMode(nextSettings.theme === 'dark');
+    setApiKey(nextSettings.apiKey);
     updateCurrentSessionId(nextCurrentSessionId);
   };
 
@@ -1013,37 +1029,65 @@ function App() {
 
   // Effect: Persist Sessions
   useEffect(() => {
-    if (skipNextSessionEffectSaveRef.current) {
-      skipNextSessionEffectSaveRef.current = false;
-      return;
-    }
+    if (!dirHandle || !isWorkspaceLoaded || isWorkspaceReadOnly) return;
+    if (sessions === syncedSessionsRef.current) return;
+    syncedSessionsRef.current = sessions;
 
     const immediate = forceImmediateSessionSaveRef.current;
     forceImmediateSessionSaveRef.current = false;
     scheduleSave('sessions', immediate);
-  }, [sessions, dirHandle, isWorkspaceLoaded, scheduleSave]);
+  }, [sessions, dirHandle, isWorkspaceLoaded, isWorkspaceReadOnly, scheduleSave]);
 
   // Effect: Persist Instructions
   useEffect(() => {
+    if (!dirHandle || !isWorkspaceLoaded || isWorkspaceReadOnly) return;
+    if (systemInstructions === syncedInstructionsRef.current) return;
+    syncedInstructionsRef.current = systemInstructions;
     scheduleSave('instructions');
-  }, [systemInstructions, dirHandle, isWorkspaceLoaded, scheduleSave]);
+  }, [systemInstructions, dirHandle, isWorkspaceLoaded, isWorkspaceReadOnly, scheduleSave]);
 
   useEffect(() => {
+    if (!dirHandle || !isWorkspaceLoaded || isWorkspaceReadOnly) return;
+    if (projects === syncedProjectsRef.current) return;
+    syncedProjectsRef.current = projects;
     scheduleSave('projects');
-  }, [projects, dirHandle, isWorkspaceLoaded, scheduleSave]);
+  }, [projects, dirHandle, isWorkspaceLoaded, isWorkspaceReadOnly, scheduleSave]);
 
   useEffect(() => {
-    if (skipNextRemoteStateEffectSaveRef.current) {
-      skipNextRemoteStateEffectSaveRef.current = false;
-      return;
-    }
+    if (!dirHandle || !isWorkspaceLoaded || isWorkspaceReadOnly) return;
+    if (projectRemoteState === syncedRemoteStateRef.current) return;
+    syncedRemoteStateRef.current = projectRemoteState;
     scheduleSave('projectRemoteState', true);
-  }, [projectRemoteState, dirHandle, isWorkspaceLoaded, scheduleSave]);
+  }, [projectRemoteState, dirHandle, isWorkspaceLoaded, isWorkspaceReadOnly, scheduleSave]);
 
   // Effect: Persist Settings (Theme, API Key, Active Session)
   useEffect(() => {
+    if (!dirHandle || !isWorkspaceLoaded || isWorkspaceReadOnly) return;
+    const nextSettings: AppSettings = {
+      theme: isDarkMode ? 'dark' : 'light',
+      apiKey,
+      lastActiveSessionId: currentSessionId || undefined
+    };
+    const synced = syncedSettingsRef.current;
+    if (
+      synced &&
+      synced.theme === nextSettings.theme &&
+      synced.apiKey === nextSettings.apiKey &&
+      synced.lastActiveSessionId === nextSettings.lastActiveSessionId
+    ) {
+      return;
+    }
+    syncedSettingsRef.current = nextSettings;
     scheduleSave('settings');
-  }, [isDarkMode, apiKey, currentSessionId, dirHandle, isWorkspaceLoaded, scheduleSave]);
+  }, [
+    isDarkMode,
+    apiKey,
+    currentSessionId,
+    dirHandle,
+    isWorkspaceLoaded,
+    isWorkspaceReadOnly,
+    scheduleSave
+  ]);
 
   useEffect(() => {
     if (!isWorkspaceLoaded) return;
@@ -1147,7 +1191,9 @@ function App() {
       createdAt: now,
       updatedAt: now
     };
-    updateProjectsState([...projectsRef.current, project]);
+    const nextProjects = [...projectsRef.current, project];
+    syncedProjectsRef.current = nextProjects;
+    updateProjectsState(nextProjects);
     setSelectedProjectId(project.id);
     scheduleSave('projects', true);
   };
@@ -1178,7 +1224,13 @@ function App() {
     state: ProjectRemoteState
   ): void => {
     assertProjectOperationCurrent(operation);
-    commitProjectRemoteState(state, false);
+    const alreadyPersisted = Boolean(
+      syncedRemoteStateRef.current && (
+        state === syncedRemoteStateRef.current ||
+        serializeCanonicalJson(state) === serializeCanonicalJson(syncedRemoteStateRef.current)
+      )
+    );
+    commitProjectRemoteState(state, alreadyPersisted);
   };
 
   const flushSavesForOperation = async (operation: ProjectOperation): Promise<void> => {
@@ -1336,6 +1388,7 @@ function App() {
           const nextProjects = projectsRef.current.map(item => (
             item.id === projectId ? updatedProject : item
           ));
+          syncedProjectsRef.current = nextProjects;
           updateProjectsState(nextProjects);
           scheduleSave('projects', true);
           await flushPendingSaves(['projects']);
@@ -1431,6 +1484,7 @@ function App() {
           throw error;
         }
         assertProjectOperationCurrent(operation);
+        syncedProjectsRef.current = nextProjects;
         updateProjectsState(nextProjects);
         commitProjectRemoteState(nextRemoteState, true);
         workspaceCoordinatorRef.current?.publishUpdate(revision);
@@ -1509,6 +1563,8 @@ function App() {
           recoveryClearError = error;
         }
         assertProjectOperationCurrent(operation);
+        syncedSessionsRef.current = nextSessions;
+        syncedProjectsRef.current = nextProjects;
         updateSessionsState(nextSessions);
         updateProjectsState(nextProjects);
         commitProjectRemoteState(nextRemoteState, true);
@@ -1781,7 +1837,8 @@ function App() {
       sessionId: id
     });
     const newSessions = sessionsRef.current.filter(session => session.id !== id);
-    forceImmediateSessionSaveRef.current = true;
+    forceImmediateSessionSaveRef.current = false;
+    syncedSessionsRef.current = newSessions;
     updateSessionsState(newSessions);
     revokeAttachmentPreviewUrls([deletedSession]);
     if (currentSessionIdRef.current === id) {
@@ -1837,8 +1894,12 @@ function App() {
   const handleDeleteSystemInstruction = (id: string) => {
       if (!canMutateWorkspace()) return;
       setSystemInstructions(prev => prev.filter(si => si.id !== id));
-      if (currentSession && currentSession.config.systemInstructionId === id) {
-          updateConfig({ ...currentSession.config, systemInstructionId: undefined });
+      if (sessionsRef.current.some(session => session.config.systemInstructionId === id)) {
+          updateSessionsState(prev => prev.map(session => (
+              session.config.systemInstructionId === id
+                  ? { ...session, config: { ...session.config, systemInstructionId: undefined } }
+                  : session
+          )));
       }
   };
 
@@ -2436,7 +2497,8 @@ function App() {
         ? {
           ...message,
           id: userMessageId,
-          ...(isEdit ? { content: editedContent, requestId, timestamp: requestTimestamp } : {})
+          requestId,
+          ...(isEdit ? { content: editedContent, timestamp: requestTimestamp } : {})
         }
         : message
     ));
@@ -2686,7 +2748,11 @@ function App() {
   const handleExportData = async () => {
     if (!dirHandle) return;
     const mobileViewport = isMobileViewport();
-    const controller = new AbortController();
+    const operation = operationRegistryRef.current.begin({
+      id: crypto.randomUUID(),
+      kind: 'workspace-export'
+    });
+    const controller = operation.controller;
     archiveAbortRef.current?.abort();
     archiveAbortRef.current = controller;
     try {
@@ -2704,7 +2770,13 @@ function App() {
             }]
           })
         : null;
+      if (!operationRegistryRef.current.isCurrent(operation)) {
+        throw createOperationAbortError();
+      }
       await flushPendingSaves();
+      if (!operationRegistryRef.current.isCurrent(operation)) {
+        throw createOperationAbortError();
+      }
       const snapshot = await readWorkspaceSnapshot(dirHandle);
       const archive = await createWorkspaceArchive(snapshot, {
         reason: 'manual',
@@ -2716,6 +2788,9 @@ function App() {
         onProgress: setArchiveProgress,
         retainBlobs: false
       });
+      if (!operationRegistryRef.current.isCurrent(operation)) {
+        throw createOperationAbortError();
+      }
       const filename = createManagedBackupFilename(
         validated.manifest.createdAt,
         validated.manifest.backupId
@@ -2729,8 +2804,15 @@ function App() {
       };
       if (fileHandle) {
         const writable = await fileHandle.createWritable();
-        await writable.write(archive);
-        await writable.close();
+        try {
+          await writable.write(archive);
+          await writable.close();
+        } catch (writeError) {
+          if (typeof writable.abort === 'function') {
+            await writable.abort().catch(() => undefined);
+          }
+          throw writeError;
+        }
       } else if (mobileViewport) {
         setPreparedPortableBackup({
           file: portableFile,
@@ -2747,6 +2829,7 @@ function App() {
       console.error("Export failed", e);
       alert(`Failed to export workspace data: ${getErrorMessage(e)}`);
     } finally {
+      operationRegistryRef.current.complete(operation);
       if (archiveAbortRef.current === controller) {
         archiveAbortRef.current = null;
         setArchiveProgress(null);
@@ -3246,7 +3329,7 @@ function App() {
               onRegenerateResponse={handleRegenerateLatestResponse}
               onShareConversation={handleShareConversation}
               onDownloadGeneratedFile={cacheGeneratedFile}
-              apiKey={apiKey}
+              apiKey={effectiveApiKey}
               isLoading={isCurrentSessionProcessing}
               readOnly={isWorkspaceInteractionReadOnly}
               projectSources={currentSessionProject?.sources.filter(

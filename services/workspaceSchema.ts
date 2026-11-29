@@ -11,30 +11,33 @@ import {
   Source,
   SystemInstruction
 } from '../types';
-import { MAX_ATTACHMENT_BYTES } from '../utils/attachmentValidation';
+import {
+  MAX_ATTACHMENT_BYTES,
+  MAX_ATTACHMENTS_PER_MESSAGE
+} from '../utils/attachmentValidation';
 import { MAX_PROJECT_SOURCES } from '../utils/projectSources';
+import { MAX_SOURCE_TITLE_LENGTH, MAX_SOURCE_URL_LENGTH } from '../utils/sourceUrls';
 import { SHA256_PATTERN } from './contentAddressing';
 import { PROMPT_CACHE_MISS_LABELS } from '../utils/promptCacheDiagnostics';
 
 export const MAX_WORKSPACE_BACKUP_BYTES = 512 * 1024 * 1024;
 
 const MAX_IDENTIFIER_LENGTH = 256;
-const MAX_API_IDENTIFIER_LENGTH = 512;
+export const MAX_API_IDENTIFIER_LENGTH = 512;
 const MAX_MIME_TYPE_LENGTH = 512;
-const MAX_SHORT_TEXT_LENGTH = 4096;
-const MAX_URL_LENGTH = 16 * 1024;
+export const MAX_SHORT_TEXT_LENGTH = MAX_SOURCE_TITLE_LENGTH;
+const MAX_URL_LENGTH = MAX_SOURCE_URL_LENGTH;
 const MAX_MESSAGE_CONTENT_LENGTH = 16 * 1024 * 1024;
 const MAX_INSTRUCTION_CONTENT_LENGTH = 2 * 1024 * 1024;
 const MAX_SESSIONS = 10_000;
 const MAX_MESSAGES_PER_SESSION = 100_000;
-const MAX_OUTPUT_MESSAGES_PER_MESSAGE = 1_000;
-const MAX_ATTACHMENTS_PER_MESSAGE = 100;
-const MAX_SOURCES_PER_MESSAGE = 1_000;
-const MAX_GENERATED_FILES_PER_MESSAGE = 1_000;
+export const MAX_OUTPUT_MESSAGES_PER_MESSAGE = 1_000;
+export const MAX_SOURCES_PER_MESSAGE = 1_000;
+export const MAX_GENERATED_FILES_PER_MESSAGE = 1_000;
 const MAX_INSTRUCTIONS = 10_000;
 export const MAX_PROJECTS = 10_000;
 const MAX_TOKEN_COUNT = 1_000_000_000_000;
-const MAX_DURATION_MS = 7 * 24 * 60 * 60 * 1000;
+export const MAX_DURATION_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_TIMESTAMP = 8_640_000_000_000_000;
 
 const LOCAL_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/;

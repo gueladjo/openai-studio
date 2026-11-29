@@ -1,6 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { WorkspaceGenerationAdapter, WorkspaceGenerationData } from './workspaceGenerationStore';
 import { WorkspaceGenerationStore } from './workspaceGenerationStore';
+import { sessionFixture } from '../test/fixtures';
+import { serializeCanonicalJson, sha256Text } from './contentAddressing';
+import { getObjectPath, WORKSPACE_MANIFEST_SLOTS } from './workspaceGeneration';
 
 class MemoryAdapter implements WorkspaceGenerationAdapter {
   readonly files = new Map<string, Blob | string>();
@@ -62,5 +65,60 @@ describe('workspace generation store', () => {
 
     expect(interleaved).toBe(true);
     expect(await store.readBlob(reference)).not.toBeNull();
+  });
+
+  it('rejects a generation with duplicate message IDs across separate session files and falls back', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const adapter = new MemoryAdapter();
+    const store = new WorkspaceGenerationStore(adapter);
+
+    await store.commit(null, {
+      ...emptyWorkspace('good-key'),
+      sessions: [
+        sessionFixture({
+          id: 'session-1',
+          messages: [{ id: 'msg-1', role: 'user', content: 'Hello', timestamp: 1 }]
+        })
+      ]
+    });
+
+    // Craft a newer manifest in slot B whose two session objects are each valid
+    // in isolation, but collide on message.id across sessions.
+    const slotAManifest = JSON.parse((await adapter.readText(WORKSPACE_MANIFEST_SLOTS[0]))!);
+    const duplicateA = sessionFixture({
+      id: 'session-dup-a',
+      messages: [{ id: 'shared-msg-id', role: 'user', content: 'A', timestamp: 1 }]
+    });
+    const duplicateB = sessionFixture({
+      id: 'session-dup-b',
+      messages: [{ id: 'shared-msg-id', role: 'user', content: 'B', timestamp: 2 }]
+    });
+    const textA = serializeCanonicalJson(duplicateA);
+    const textB = serializeCanonicalJson(duplicateB);
+    const refA = {
+      id: duplicateA.id,
+      sha256: sha256Text(textA),
+      byteLength: new TextEncoder().encode(textA).byteLength
+    };
+    const refB = {
+      id: duplicateB.id,
+      sha256: sha256Text(textB),
+      byteLength: new TextEncoder().encode(textB).byteLength
+    };
+    await adapter.writeText(getObjectPath(refA), textA);
+    await adapter.writeText(getObjectPath(refB), textB);
+
+    const corruptManifest = {
+      ...slotAManifest,
+      revision: slotAManifest.revision + 1,
+      sessions: [refA, refB]
+    };
+    await adapter.writeText(WORKSPACE_MANIFEST_SLOTS[1], serializeCanonicalJson(corruptManifest));
+
+    const loaded = await store.readCurrent();
+    expect(loaded?.slot).toBe(WORKSPACE_MANIFEST_SLOTS[0]);
+    expect(loaded?.manifest.revision).toBe(slotAManifest.revision);
+    expect(loaded?.sessions.map(session => session.id)).toEqual(['session-1']);
+    warn.mockRestore();
   });
 });

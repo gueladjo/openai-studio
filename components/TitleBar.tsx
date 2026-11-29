@@ -9,10 +9,18 @@ export function TitleBar() {
   const [isMaximized, setIsMaximized] = useState(false);
 
   useEffect(() => {
-    if (window.electronAPI) {
-      window.electronAPI.isMaximized().then(setIsMaximized);
-      window.electronAPI.onMaximizedChange(setIsMaximized);
-    }
+    const electronApi = window.electronAPI;
+    if (!electronApi) return;
+
+    let active = true;
+    void electronApi.isMaximized().then(maximized => {
+      if (active) setIsMaximized(maximized);
+    });
+    const unsubscribe = electronApi.onMaximizedChange(setIsMaximized);
+    return () => {
+      active = false;
+      unsubscribe?.();
+    };
   }, []);
 
   const handleMinimize = () => window.electronAPI?.minimize();

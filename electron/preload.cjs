@@ -11,7 +11,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   isMaximized: () => ipcRenderer.invoke('window-is-maximized'),
   writeClipboardText: (text) => ipcRenderer.invoke('clipboard-write-text', text),
   onMaximizedChange: (callback) => {
-    ipcRenderer.on('window-maximized-change', (_event, isMaximized) => callback(isMaximized));
+    const listener = (_event, isMaximized) => callback(isMaximized);
+    ipcRenderer.on('window-maximized-change', listener);
+    return () => ipcRenderer.removeListener('window-maximized-change', listener);
   },
   onCloseRequested: (callback) => {
     const listener = () => callback();

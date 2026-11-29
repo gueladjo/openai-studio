@@ -193,8 +193,7 @@ The version displayed in Settings is compiled from `package.json`. Advance it wi
 Use the **New project** shortcut beside the sidebar's **Projects** heading, or
 the button on the welcome screen, to create a recurring-work container. A
 project owns its instructions, chats, and source library. New project chats
-start from the model, reasoning, verbosity, and tool settings that were active
-when the project was created; those defaults cannot be edited afterward.
+inherit the last used chat configuration globally (just like standalone chats).
 Project instructions are resolved live for every future request; changing
 them does not rewrite earlier messages. Create project chats from the project
 home or the shortcut beside its sidebar row. The shortcut beside **Chats**

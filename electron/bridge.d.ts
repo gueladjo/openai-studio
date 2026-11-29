@@ -6,7 +6,7 @@ export interface ElectronAPI {
   close(): void;
   restoreFocusAfterDialog(): Promise<void>;
   isMaximized(): Promise<boolean>;
-  onMaximizedChange(callback: (isMaximized: boolean) => void): void;
+  onMaximizedChange(callback: (isMaximized: boolean) => void): () => void;
   writeClipboardText(text: string): Promise<void>;
   onCloseRequested(callback: () => void): () => void;
   confirmClose(): void;

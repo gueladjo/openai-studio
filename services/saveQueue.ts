@@ -92,10 +92,12 @@ export class VersionedSaveQueue<Key extends string> {
       }
     });
 
-    while (true) {
+    while (!this.disposed) {
       if (this.drainPromise || this.queuedKeys.size > 0) {
         await this.drain();
       }
+
+      if (this.disposed) return;
 
       const outstanding = keys.filter(key => (
         this.getSavedVersion(key) < (targetVersions.get(key) || 0)
@@ -132,6 +134,7 @@ export class VersionedSaveQueue<Key extends string> {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.queuedKeys.clear();
     this.debounceTimers.forEach(timer => this.clearTimer(timer));
     this.debounceTimers.clear();
     this.cancelRetryTimer();
@@ -141,22 +144,27 @@ export class VersionedSaveQueue<Key extends string> {
     if (this.drainPromise) return this.drainPromise;
 
     const run = (async () => {
-      while (this.queuedKeys.size > 0) {
+      while (!this.disposed && this.queuedKeys.size > 0) {
         const keys = Array.from(this.queuedKeys);
         let firstError: Error | null = null;
 
         for (const key of keys) {
+          if (this.disposed) break;
           const version = this.getVersion(key);
 
           try {
             await this.persist(key, version);
+            if (this.disposed) break;
             this.handleSuccessfulWrite(key, version);
           } catch (error) {
+            if (this.disposed) break;
             const saveError = toError(error);
             this.failedKeys.add(key);
             if (!firstError) firstError = saveError;
           }
         }
+
+        if (this.disposed) return;
 
         if (firstError) {
           this.scheduleAutomaticRetry(firstError);
@@ -173,6 +181,8 @@ export class VersionedSaveQueue<Key extends string> {
   }
 
   private handleSuccessfulWrite(key: Key, version: number): void {
+    if (this.disposed) return;
+
     this.savedVersions.set(
       key,
       Math.max(this.getSavedVersion(key), version)
@@ -202,8 +212,11 @@ export class VersionedSaveQueue<Key extends string> {
   }
 
   private scheduleKey(key: Key, delayMs: number): void {
+    if (this.disposed) return;
+
     const timer = this.setTimer(() => {
       this.debounceTimers.delete(key);
+      if (this.disposed) return;
       this.queuedKeys.add(key);
       void this.drain().catch(error => {
         console.error(`Failed to persist ${key}`, error);
@@ -213,7 +226,7 @@ export class VersionedSaveQueue<Key extends string> {
   }
 
   private scheduleAutomaticRetry(error: Error): void {
-    if (this.retryTimer !== null) return;
+    if (this.disposed || this.retryTimer !== null) return;
 
     const delayMs = this.retryDelaysMs[this.retryAttempt] ?? null;
     if (delayMs === null) {
@@ -245,7 +258,7 @@ export class VersionedSaveQueue<Key extends string> {
   }
 
   private reportRecoveryIfComplete(): void {
-    if (this.failedKeys.size > 0) return;
+    if (this.disposed || this.failedKeys.size > 0) return;
 
     const hadFailure = this.hasReportedFailure;
     this.cancelRetryTimer();
