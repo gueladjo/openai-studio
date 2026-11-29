@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   excludeWebManifestFromPrecache,
   getAppBase,
+  getHtmlContentSecurityPolicy,
   getInjectedProcessEnvironment,
   getPwaManifest
 } from './vite.config';
@@ -56,5 +57,19 @@ describe('build configuration policy', () => {
     ])).toEqual([
       { url: 'index.html', revision: 'index-1' }
     ]);
+  });
+
+  it('builds a strict HTML Content Security Policy for production bundles', () => {
+    const policy = getHtmlContentSecurityPolicy();
+
+    expect(policy).toContain("default-src 'self'");
+    expect(policy).toContain("script-src 'self'");
+    expect(policy).not.toContain("script-src 'self' 'unsafe-inline'");
+    expect(policy).toContain("img-src 'self' data: blob:");
+    expect(policy).toContain("connect-src 'self' https://api.openai.com");
+    expect(policy).toContain("worker-src 'self' blob:");
+    expect(policy).toContain("object-src 'none'");
+    expect(policy).toContain("frame-src 'none'");
+    expect(policy).not.toContain('frame-ancestors');
   });
 });

@@ -12,9 +12,11 @@ const harness = vi.hoisted(() => {
   const createWindow = () => {
     const windowHandlers = new Map();
     const webContentsHandlers = new Map();
+    const mainFrame = { frameId: 1 };
     const webContents = {
       focus: vi.fn(),
       isDestroyed: vi.fn(() => false),
+      mainFrame,
       on: vi.fn((event, handler) => {
         webContentsHandlers.set(event, handler);
       }),
@@ -89,6 +91,16 @@ const harness = vi.hoisted(() => {
       popup: vi.fn()
     }))
   };
+  const session = {
+    defaultSession: {
+      webRequest: {
+        onHeadersReceived: vi.fn(handler => {
+          session.headersHandler = handler;
+        })
+      }
+    },
+    headersHandler: undefined
+  };
   const shell = {
     openExternal: vi.fn().mockResolvedValue(undefined)
   };
@@ -103,6 +115,7 @@ const harness = vi.hoisted(() => {
     ipcMain,
     ipcOnHandlers,
     Menu,
+    session,
     shell,
     windows
   };
@@ -115,6 +128,7 @@ vi.mock('electron', () => ({
   dialog: harness.dialog,
   ipcMain: harness.ipcMain,
   Menu: harness.Menu,
+  session: harness.session,
   shell: harness.shell
 }));
 
@@ -125,6 +139,7 @@ describe('Electron main-process policy', () => {
     harness.ipcHandleHandlers.clear();
     harness.ipcOnHandlers.clear();
     harness.windows.length = 0;
+    harness.session.headersHandler = undefined;
     vi.clearAllMocks();
     harness.app.isPackaged = true;
     harness.app.requestSingleInstanceLock.mockReturnValue(true);
@@ -148,7 +163,12 @@ describe('Electron main-process policy', () => {
     return window;
   };
 
-  it('creates an isolated renderer and keeps all navigation under policy', async () => {
+  const trustedSenderEvent = (window) => ({
+    sender: window.webContents,
+    senderFrame: window.webContents.mainFrame
+  });
+
+  it('creates a sandboxed isolated renderer and keeps navigation, webviews, and CSP under policy', async () => {
     const window = await loadMain();
     const options = harness.BrowserWindow.mock.calls[0][0];
 
@@ -156,10 +176,40 @@ describe('Electron main-process policy', () => {
       frame: false,
       webPreferences: {
         nodeIntegration: false,
-        contextIsolation: true
+        contextIsolation: true,
+        sandbox: true
       }
     });
     expect(options.webPreferences.preload).toMatch(/electron[/\\]preload\.cjs$/);
+
+    const webviewEvent = { preventDefault: vi.fn() };
+    window.webContentsHandlers.get('will-attach-webview')(webviewEvent);
+    expect(webviewEvent.preventDefault).toHaveBeenCalledTimes(1);
+
+    const appUrl = window.loadURL.mock.calls[0][0];
+    const headersHandler = harness.session.headersHandler;
+    expect(headersHandler).toEqual(expect.any(Function));
+
+    const appResponseCallback = vi.fn();
+    headersHandler(
+      { url: appUrl, responseHeaders: { 'Content-Type': ['text/html'] } },
+      appResponseCallback
+    );
+    const appCsp = appResponseCallback.mock.calls[0][0].responseHeaders['Content-Security-Policy'][0];
+    expect(appCsp).toContain("script-src 'self'");
+    expect(appCsp).toContain("img-src 'self' data: blob:");
+    expect(appCsp).toContain("connect-src 'self' https://api.openai.com");
+    expect(appCsp).toContain("frame-ancestors 'none'");
+
+    const externalHeaders = { 'Content-Type': ['application/json'] };
+    const externalResponseCallback = vi.fn();
+    headersHandler(
+      { url: 'https://api.openai.com/v1/responses', responseHeaders: externalHeaders },
+      externalResponseCallback
+    );
+    expect(externalResponseCallback).toHaveBeenCalledWith({
+      responseHeaders: externalHeaders
+    });
 
     const openHandler = window.webContents.openHandler;
     expect(openHandler({ url: 'https://example.com/docs' })).toEqual({
@@ -175,7 +225,6 @@ describe('Electron main-process policy', () => {
     expect(harness.shell.openExternal).not.toHaveBeenCalled();
 
     const navigate = window.webContentsHandlers.get('will-navigate');
-    const appUrl = window.loadURL.mock.calls[0][0];
     const sameDocumentEvent = { preventDefault: vi.fn() };
     navigate(sameDocumentEvent, `${appUrl}#response`);
     expect(sameDocumentEvent.preventDefault).not.toHaveBeenCalled();
@@ -215,12 +264,56 @@ describe('Electron main-process policy', () => {
       'window-restore-focus-after-dialog'
     );
 
-    await restoreFocus({ sender: window.webContents });
+    await restoreFocus(trustedSenderEvent(window));
 
     expect(window.show).toHaveBeenCalledTimes(1);
     expect(window.focus).toHaveBeenCalledTimes(1);
     expect(window.webContents.focus).toHaveBeenCalledTimes(1);
     expect(() => restoreFocus({ sender: {} })).toThrow('untrusted renderer');
+    expect(() => restoreFocus({
+      sender: window.webContents,
+      senderFrame: { frameId: 2 }
+    })).toThrow('untrusted renderer');
+  });
+
+  it('validates main-window and main-frame sender identity for clipboard and window controls', async () => {
+    const window = await loadMain();
+    const writeClipboard = harness.ipcHandleHandlers.get('clipboard-write-text');
+    const isMaximized = harness.ipcHandleHandlers.get('window-is-maximized');
+    const minimize = harness.ipcOnHandlers.get('window-minimize');
+    const maximize = harness.ipcOnHandlers.get('window-maximize');
+    const closeWindow = harness.ipcOnHandlers.get('window-close');
+
+    const subframeEvent = {
+      sender: window.webContents,
+      senderFrame: { frameId: 2 }
+    };
+    const unknownEvent = { sender: {}, senderFrame: window.webContents.mainFrame };
+
+    expect(() => writeClipboard(unknownEvent, 'secret')).toThrow('untrusted renderer');
+    expect(() => writeClipboard(subframeEvent, 'secret')).toThrow('untrusted renderer');
+    expect(harness.clipboard.writeText).not.toHaveBeenCalled();
+
+    writeClipboard(trustedSenderEvent(window), 'copied text');
+    expect(harness.clipboard.writeText).toHaveBeenCalledWith('copied text');
+
+    expect(() => isMaximized(unknownEvent)).toThrow('untrusted renderer');
+    expect(() => isMaximized(subframeEvent)).toThrow('untrusted renderer');
+    expect(isMaximized(trustedSenderEvent(window))).toBe(false);
+
+    minimize(subframeEvent);
+    maximize(subframeEvent);
+    closeWindow(subframeEvent);
+    expect(window.minimize).not.toHaveBeenCalled();
+    expect(window.maximize).not.toHaveBeenCalled();
+    expect(window.close).not.toHaveBeenCalled();
+
+    minimize(trustedSenderEvent(window));
+    maximize(trustedSenderEvent(window));
+    closeWindow(trustedSenderEvent(window));
+    expect(window.minimize).toHaveBeenCalledTimes(1);
+    expect(window.maximize).toHaveBeenCalledTimes(1);
+    expect(window.close).toHaveBeenCalledTimes(1);
   });
 
   it('deduplicates close requests and allows the renderer to cancel or confirm', async () => {
@@ -237,12 +330,12 @@ describe('Electron main-process policy', () => {
     );
 
     const cancel = harness.ipcOnHandlers.get('window-close-cancelled');
-    cancel({ sender: window.webContents });
+    cancel(trustedSenderEvent(window));
     close({ preventDefault: vi.fn() });
     expect(window.webContents.send).toHaveBeenCalledTimes(2);
 
     const confirm = harness.ipcOnHandlers.get('window-close-confirmed');
-    confirm({ sender: window.webContents });
+    confirm(trustedSenderEvent(window));
     expect(window.close).toHaveBeenCalledTimes(1);
 
     const confirmedCloseEvent = { preventDefault: vi.fn() };
@@ -277,15 +370,15 @@ describe('Electron main-process policy', () => {
     const close = window.windowHandlers.get('close');
     const listenerReady = harness.ipcOnHandlers.get('window-close-listener-ready');
 
-    listenerReady({ sender: window.webContents });
+    listenerReady(trustedSenderEvent(window));
     expect(window.webContents.send).not.toHaveBeenCalled();
 
     close({ preventDefault: vi.fn() });
-    listenerReady({ sender: window.webContents });
+    listenerReady(trustedSenderEvent(window));
     expect(window.webContents.send).toHaveBeenCalledTimes(2);
 
     window.webContentsHandlers.get('did-start-loading')();
-    listenerReady({ sender: window.webContents });
+    listenerReady(trustedSenderEvent(window));
     expect(window.webContents.send).toHaveBeenCalledTimes(2);
     close({ preventDefault: vi.fn() });
     expect(window.webContents.send).toHaveBeenCalledTimes(3);
@@ -305,19 +398,23 @@ describe('Electron main-process policy', () => {
     expect(harness.app.quit).not.toHaveBeenCalled();
 
     const confirm = harness.ipcOnHandlers.get('window-close-confirmed');
-    confirm({ sender: window.webContents });
+    confirm(trustedSenderEvent(window));
     expect(harness.app.quit).toHaveBeenCalledTimes(1);
     expect(window.close).not.toHaveBeenCalled();
   });
 
-  it('keeps backup IPC scoped to the main renderer and managed filenames', async () => {
+  it('keeps backup IPC scoped to the main renderer main frame and managed filenames', async () => {
     const window = await loadMain();
     const status = harness.ipcHandleHandlers.get('backup-destination-status');
     const startWrite = harness.ipcHandleHandlers.get('backup-write-start');
 
     expect(() => status({ sender: {} })).toThrow('untrusted renderer');
+    expect(() => status({
+      sender: window.webContents,
+      senderFrame: { frameId: 2 }
+    })).toThrow('untrusted renderer');
     await expect(startWrite(
-      { sender: window.webContents },
+      trustedSenderEvent(window),
       '../outside.zip'
     )).rejects.toThrow('filename is invalid');
   });
@@ -338,7 +435,7 @@ describe('Electron main-process policy', () => {
 
       try {
         const window = await loadMain();
-        const senderEvent = { sender: window.webContents };
+        const senderEvent = trustedSenderEvent(window);
         const choose = harness.ipcHandleHandlers.get('backup-choose-directory');
         const startWrite = harness.ipcHandleHandlers.get('backup-write-start');
         const writeChunk = harness.ipcHandleHandlers.get('backup-write-chunk');

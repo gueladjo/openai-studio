@@ -12,6 +12,7 @@ import {
   DEV_SERVER_ORIGIN,
   DEV_SERVER_PORT
 } from './electron/devServer.js';
+import { buildContentSecurityPolicy } from './electron/csp.js';
 
 const packageJson = JSON.parse(
   readFileSync(new URL('./package.json', import.meta.url), 'utf-8')
@@ -68,6 +69,41 @@ export const getPwaManifest = (base: string) => ({
   ]
 });
 
+export const getHtmlContentSecurityPolicy = (): string => (
+  buildContentSecurityPolicy({ dev: false, includeFrameAncestors: false })
+);
+
+const contentSecurityPolicyPlugin = (): Plugin => ({
+  name: 'openai-studio-csp',
+  configureServer(server) {
+    const devPolicy = buildContentSecurityPolicy({
+      dev: true,
+      includeFrameAncestors: true
+    });
+    server.middlewares.use((_request, response, next) => {
+      response.setHeader('Content-Security-Policy', devPolicy);
+      next();
+    });
+  },
+  transformIndexHtml: {
+    order: 'post',
+    handler(html, context) {
+      if (context.server) return html;
+      return {
+        html,
+        tags: [{
+          tag: 'meta',
+          attrs: {
+            'http-equiv': 'Content-Security-Policy',
+            content: getHtmlContentSecurityPolicy()
+          },
+          injectTo: 'head-prepend'
+        }]
+      };
+    }
+  }
+});
+
 const electronDevHealthPlugin = (): Plugin => ({
   name: 'electron-dev-health',
   configureServer(server) {
@@ -100,6 +136,7 @@ export default defineConfig(({ mode }) => {
     base,
     plugins: [
       react(),
+      contentSecurityPolicyPlugin(),
       isElectron && electronDevHealthPlugin(),
       // Only enable PWA for web builds
       !isElectron && VitePWA({

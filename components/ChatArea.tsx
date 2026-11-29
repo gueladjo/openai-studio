@@ -1,4 +1,6 @@
 import React, {
+  createContext,
+  useContext,
   useRef,
   useCallback,
   useEffect,
@@ -47,7 +49,7 @@ import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import { getModelConfig } from '../constants';
 import { PROMPT_CACHE_MISS_LABELS } from '../utils/promptCacheDiagnostics';
-import { getSourcePresentation } from '../utils/sourceUrls';
+import { getSourcePresentation, parseSourceUrl } from '../utils/sourceUrls';
 import {
   ATTACHMENT_INPUT_ACCEPT,
   isSupportedImageAttachment,
@@ -662,15 +664,6 @@ const SourcesBlock = ({ sources }: { sources: Source[] }) => {
             <>
               {source.kind === 'file' ? (
                 <FileText size={12} className="shrink-0 text-ink-3" aria-hidden="true" />
-              ) : sourcePresentation.hostname ? (
-                <img
-                  src={`https://www.google.com/s2/favicons?domain=${sourcePresentation.hostname}&sz=32`}
-                  alt=""
-                  className="h-3.5 w-3.5 rounded-sm opacity-80"
-                  onError={(e) => {
-                    (e.target as HTMLImageElement).style.display = 'none';
-                  }}
-                />
               ) : (
                 <Globe size={12} className="shrink-0 text-ink-3" aria-hidden="true" />
               )}
@@ -950,6 +943,82 @@ const CodeBlock = ({node, children, ...props}: any) => {
   );
 };
 
+const SAFE_INLINE_MARKDOWN_IMAGE_URL =
+  /^data:image\/(?:png|jpe?g|gif|webp|avif)(?:;[a-z0-9.+-]+=[^;,]+)*(?:;base64)?,/i;
+const ABSOLUTE_HTTP_URL = /^https?:\/\//i;
+const BLOB_URL = /^blob:/i;
+
+const InsideMarkdownLinkContext = createContext(false);
+
+const isSafeInlineMarkdownImageUrl = (url: string): boolean => (
+  SAFE_INLINE_MARKDOWN_IMAGE_URL.test(url) || BLOB_URL.test(url)
+);
+
+const parseAbsoluteExternalUrl = (url?: string | null): string | null => {
+  const trimmed = url?.trim();
+  if (!trimmed || !ABSOLUTE_HTTP_URL.test(trimmed)) return null;
+  return parseSourceUrl(trimmed)?.href ?? null;
+};
+
+export const markdownUrlTransform = (
+  url: string,
+  key: string,
+  node: { tagName?: string }
+): string => {
+  const trimmed = url.trim();
+  if (!trimmed) return '';
+
+  if (key === 'href' && node.tagName === 'a') {
+    if (trimmed.startsWith('#')) return trimmed;
+    return parseAbsoluteExternalUrl(trimmed) ?? '';
+  }
+
+  if (key === 'src' && node.tagName === 'img') {
+    if (isSafeInlineMarkdownImageUrl(trimmed)) return trimmed;
+    return parseAbsoluteExternalUrl(trimmed) ?? '';
+  }
+
+  return '';
+};
+
+const MarkdownImage = ({ node: _node, src, alt, title, ...props }: any) => {
+  const insideLink = useContext(InsideMarkdownLinkContext);
+  const trimmedSrc = typeof src === 'string' ? src.trim() : '';
+  const trimmedAlt = typeof alt === 'string' ? alt.trim() : '';
+
+  if (trimmedSrc && isSafeInlineMarkdownImageUrl(trimmedSrc)) {
+    return (
+      <img
+        {...props}
+        src={trimmedSrc}
+        alt={alt ?? ''}
+        title={title}
+      />
+    );
+  }
+
+  const externalHref = parseAbsoluteExternalUrl(trimmedSrc);
+  if (externalHref) {
+    const label = trimmedAlt || externalHref;
+    if (insideLink) {
+      return <span>{label}</span>;
+    }
+    return (
+      <a
+        href={externalHref}
+        target="_blank"
+        rel="noopener noreferrer"
+        title={title || externalHref}
+        className="text-accent underline decoration-accent/40 underline-offset-2 hover:decoration-accent"
+      >
+        {label}
+      </a>
+    );
+  }
+
+  return trimmedAlt ? <span>{trimmedAlt}</span> : null;
+};
+
 export const markdownComponents = {
   pre: CodeBlock,
   code: ({node, children, ...props}: any) => {
@@ -964,28 +1033,35 @@ export const markdownComponents = {
       <table {...props}>{children}</table>
     </div>
   ),
-  a: ({node, href, children, ...props}: any) => {
+  img: MarkdownImage,
+  a: ({node, href, target: _target, rel: _rel, children, ...props}: any) => {
     const isFootnote = /^\[\d+\]$/.test(String(children));
     const className = isFootnote
       ? 'ml-0.5 font-semibold text-accent no-underline hover:text-accent-hover'
       : 'text-accent underline decoration-accent/40 underline-offset-2 hover:decoration-accent';
-    // react-markdown blanks unsafe URLs; a bare anchor would reload the app.
-    if (!href) {
+    const trimmedHref = typeof href === 'string' ? href.trim() : '';
+    const isInPageFragment = trimmedHref.startsWith('#');
+    const externalHref = isInPageFragment ? null : parseAbsoluteExternalUrl(trimmedHref);
+
+    // Only in-page fragments and validated http(s) URLs become clickable links.
+    if (!isInPageFragment && !externalHref) {
       return <span className={className}>{children}</span>;
     }
-    // Only absolute web links leave the app; fragments and footnotes stay in-page.
-    const opensNewTab = /^https?:\/\//i.test(href);
+
+    const safeHref = isInPageFragment ? trimmedHref : externalHref!;
     return (
-      <a
-        href={href}
-        target={opensNewTab ? '_blank' : undefined}
-        rel={opensNewTab ? 'noopener noreferrer' : undefined}
-        title={href}
-        className={className}
-        {...props}
-      >
-        {children}
-      </a>
+      <InsideMarkdownLinkContext.Provider value={true}>
+        <a
+          {...props}
+          href={safeHref}
+          target={externalHref ? '_blank' : undefined}
+          rel={externalHref ? 'noopener noreferrer' : undefined}
+          title={safeHref}
+          className={className}
+        >
+          {children}
+        </a>
+      </InsideMarkdownLinkContext.Provider>
     );
   }
 };
@@ -994,6 +1070,7 @@ export const AssistantMarkdown = ({ children }: { children: string }) => (
   <ReactMarkdown
     remarkPlugins={[remarkGfm, remarkMath]}
     rehypePlugins={[rehypeKatex, rehypeHighlight]}
+    urlTransform={markdownUrlTransform}
     components={markdownComponents}
   >
     {normalizeMarkdownMath(children)}

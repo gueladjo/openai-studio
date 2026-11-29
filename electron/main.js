@@ -2,6 +2,7 @@ import {
   app,
   BrowserWindow,
   ipcMain,
+  session,
   shell,
   Menu,
   clipboard,
@@ -13,6 +14,11 @@ import {
   DEV_SERVER_ORIGIN,
   waitForVerifiedDevServer
 } from './devServer.js';
+import {
+  applyContentSecurityPolicyHeader,
+  buildContentSecurityPolicy,
+  isAppCspTarget
+} from './csp.js';
 import { isSafeExternalUrl, isSameAppDocument } from './urlPolicy.js';
 import { BackupFileManager } from './backupFiles.js';
 
@@ -29,12 +35,58 @@ let appQuitPending = false;
 let rendererGone = false;
 const backupFileManager = new BackupFileManager();
 
-const assertMainWindowSender = (event) => {
+const getTrustedMainWindow = (event) => {
+  if (!event || !event.sender || !mainWindow || mainWindow.isDestroyed()) {
+    return null;
+  }
   const win = BrowserWindow.fromWebContents(event.sender);
-  if (!win || win !== mainWindow) {
-    throw new Error('Backup operation was requested by an untrusted renderer.');
+  if (!win || win !== mainWindow || win.webContents.isDestroyed()) {
+    return null;
+  }
+  const mainFrame = win.webContents.mainFrame;
+  if (!mainFrame || event.senderFrame !== mainFrame) {
+    return null;
   }
   return win;
+};
+
+const assertMainWindowSender = (event) => {
+  const win = getTrustedMainWindow(event);
+  if (!win) {
+    throw new Error('Operation was requested by an untrusted renderer.');
+  }
+  return win;
+};
+
+const getAppUrls = () => {
+  const isDev = !app.isPackaged;
+  const distDir = path.join(__dirname, '../dist');
+  const distDirUrl = pathToFileURL(distDir).href;
+  const appDirUrl = distDirUrl.endsWith('/') ? distDirUrl : `${distDirUrl}/`;
+  const appUrl = isDev
+    ? DEV_SERVER_ORIGIN
+    : pathToFileURL(path.join(distDir, 'index.html')).href;
+  return { isDev, appUrl, appDirUrl };
+};
+
+const installContentSecurityPolicy = () => {
+  const { isDev, appUrl, appDirUrl } = getAppUrls();
+  const policy = buildContentSecurityPolicy({
+    dev: isDev,
+    includeFrameAncestors: true
+  });
+  session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+    if (!isAppCspTarget(details.url, { isDev, appUrl, appDirUrl })) {
+      callback({ responseHeaders: details.responseHeaders });
+      return;
+    }
+    callback({
+      responseHeaders: applyContentSecurityPolicyHeader(
+        details.responseHeaders,
+        policy
+      )
+    });
+  });
 };
 
 const finishWindowClose = (win) => {
@@ -81,12 +133,12 @@ const focusMainWindow = () => focusWindow(mainWindow);
 
 // Window control IPC handlers
 ipcMain.on('window-minimize', (event) => {
-  const win = BrowserWindow.fromWebContents(event.sender);
+  const win = getTrustedMainWindow(event);
   if (win) win.minimize();
 });
 
 ipcMain.on('window-maximize', (event) => {
-  const win = BrowserWindow.fromWebContents(event.sender);
+  const win = getTrustedMainWindow(event);
   if (win) {
     if (win.isMaximized()) {
       win.unmaximize();
@@ -97,18 +149,18 @@ ipcMain.on('window-maximize', (event) => {
 });
 
 ipcMain.on('window-close', (event) => {
-  const win = BrowserWindow.fromWebContents(event.sender);
+  const win = getTrustedMainWindow(event);
   if (win) win.close();
 });
 
 ipcMain.on('window-close-confirmed', (event) => {
-  const win = BrowserWindow.fromWebContents(event.sender);
-  if (win && win === mainWindow) finishWindowClose(win);
+  const win = getTrustedMainWindow(event);
+  if (win) finishWindowClose(win);
 });
 
 ipcMain.on('window-close-cancelled', (event) => {
-  const win = BrowserWindow.fromWebContents(event.sender);
-  if (!win || win !== mainWindow || closeConfirmed) return;
+  const win = getTrustedMainWindow(event);
+  if (!win || closeConfirmed) return;
 
   closeRequestPending = false;
   appQuitPending = false;
@@ -117,21 +169,21 @@ ipcMain.on('window-close-cancelled', (event) => {
 // A close requested before the renderer registered its listener (an early
 // Alt+F4 while the pre-loader showed) would otherwise be lost.
 ipcMain.on('window-close-listener-ready', (event) => {
-  const win = BrowserWindow.fromWebContents(event.sender);
-  if (!win || win !== mainWindow || closeConfirmed || !closeRequestPending) return;
+  const win = getTrustedMainWindow(event);
+  if (!win || closeConfirmed || !closeRequestPending) return;
   win.webContents.send('window-close-requested');
 });
 
-ipcMain.handle('window-is-maximized', (event) => {
-  const win = BrowserWindow.fromWebContents(event.sender);
-  return win ? win.isMaximized() : false;
-});
+ipcMain.handle('window-is-maximized', (event) => (
+  assertMainWindowSender(event).isMaximized()
+));
 
 ipcMain.handle('window-restore-focus-after-dialog', (event) => {
   focusWindow(assertMainWindowSender(event));
 });
 
-ipcMain.handle('clipboard-write-text', (_event, text) => {
+ipcMain.handle('clipboard-write-text', (event, text) => {
+  assertMainWindowSender(event);
   clipboard.writeText(String(text ?? ''));
 });
 
@@ -218,7 +270,7 @@ function createWindow() {
     webPreferences: {
       nodeIntegration: false,
       contextIsolation: true,
-      sandbox: false,
+      sandbox: true,
       preload: path.join(__dirname, 'preload.cjs')
     },
     // Frameless window for custom title bar (Discord-style)
@@ -273,11 +325,12 @@ function createWindow() {
   // Remove the menu bar (optional, makes it look more like a native tool)
   win.setMenuBarVisibility(false);
 
-  // Check if we're in development mode
-  const isDev = !app.isPackaged;
-  const appUrl = isDev
-    ? DEV_SERVER_ORIGIN
-    : pathToFileURL(path.join(__dirname, '../dist/index.html')).href;
+  const { isDev, appUrl } = getAppUrls();
+
+  // Deny any embedded <webview> attachment.
+  win.webContents.on('will-attach-webview', (event) => {
+    event.preventDefault();
+  });
 
   // Open external links in default browser instead of in the app
   win.webContents.setWindowOpenHandler(({ url }) => {
@@ -412,6 +465,7 @@ if (!gotSingleInstanceLock) {
     } catch (error) {
       console.error('Failed to initialize the backup destination.', error);
     }
+    installContentSecurityPolicy();
     createWindow();
     void backupFileManager.cleanupStalePartials().catch(error => {
       console.error('Failed to clean stale backup partials.', error);

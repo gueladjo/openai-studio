@@ -54,6 +54,7 @@ OpenAI Studio is a direct client, not a local-only inference application:
 - Local workspace schema v5 and portable ZIP format v3 are the only supported
   data formats. Earlier local formats are left untouched but cannot be opened,
   and earlier ZIP versions are rejected.
+- Assistant Markdown does not automatically fetch remote images or third-party citation favicons: remote Markdown images render as clickable external links, and production builds enforce a strict Content Security Policy restricting network connections to the app origin and `https://api.openai.com` (with Google Fonts loaded for stylesheets and font files).
 
 Do not put a shared or production API key into a publicly deployed build. Each user should enter their own key in Settings.
 

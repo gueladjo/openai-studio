@@ -200,10 +200,15 @@ Math accepts dollar delimiters as well as `\(...\)`
 and `\[...\]`; delimiter normalization must not alter Markdown code spans or
 fenced code blocks. A single dollar sign immediately followed by a digit is
 treated as currency text rather than a math delimiter; `$$` display delimiters
-are exempt. Use `\(...\)` for numeric-leading inline math. Only absolute
-`http(s)` links open in a new tab; footnote and other in-page links navigate
-within the document, and links whose URL was blanked by sanitization render as
-plain text.
+are exempt. Use `\(...\)` for numeric-leading inline math. Only validated absolute `http(s)` links open in a new tab with
+`noopener noreferrer`; only in-page `#` fragment links navigate within the
+document; protocol-relative, relative, and unsupported-scheme URLs render as
+plain text. Markdown images allow inline raster `data:image/*` (PNG, JPEG, GIF,
+WebP, AVIF) and `blob:` sources; remote `http(s)` Markdown images never render
+auto-fetching `<img>` tags and instead render as safe external links (or plain
+label text when already inside a Markdown link), while non-`http(s)` or SVG
+image URLs render only alt text. Web citation chips use a local globe icon
+rather than fetching third-party favicons.
 Generated files are cached into the shared local blob store when possible.
 Cached files remain downloadable without an API key. An uncached download
 requires the in-app key plus both remote container and file IDs. Cache failure
@@ -419,9 +424,10 @@ Primary boundaries are:
   `services/operationRegistry.ts`, and `services/serializedOperationQueue.ts`:
   cross-tab ownership, versioned saves, in-flight ownership, invalidation, and
   serialization of destructive work.
-- `electron/main.js`, `electron/preload.cjs`, and `electron/backupFiles.js`:
-  Electron lifecycle, narrow renderer IPC, navigation policy, folder selection,
-  and atomic managed-file operations.
+- `electron/main.js`, `electron/preload.cjs`, `electron/csp.js`, and
+  `electron/backupFiles.js`: Electron lifecycle, sandboxed renderer isolation,
+  narrow renderer IPC, CSP and navigation policy, folder selection, and atomic
+  managed-file operations.
 
 Keep locally testable rules in these modules rather than adding them to
 `App.tsx`. Responses API request, input, tool, usage, and stream-event types in
@@ -1013,15 +1019,32 @@ definite 85dvh height, with a fixed close header and bottom safe-area padding;
 its remaining height bounds the scrollable settings panel so every tool stays
 reachable even when instruction or Web Search options are expanded.
 
-Electron is a frameless, single-instance window. `nodeIntegration` is off and
-`contextIsolation` is on. The preload bridge is limited to window controls,
-clipboard writes, close coordination, and validated managed-backup operations.
-`electron/bridge.d.ts` owns the complete renderer bridge contract. The bridge
-is absent in web mode; Electron supplies every declared method from its matching
-preload. Renderer consumers and typed test doubles use this single declaration,
-and `electron/preload.test.ts` checks the exposed shape and backup adapter flow.
-New-window and external navigation are denied in the renderer and opened in the
-system browser under `electron/urlPolicy.js`.
+Electron is a frameless, single-instance window. `nodeIntegration` is off,
+`contextIsolation` is on, and Chromium `sandbox` is on (`sandbox: true`).
+`<webview>` attachment is denied. The preload bridge is limited to window
+controls, clipboard writes, close coordination, and validated managed-backup
+operations. All IPC handlers validate both the main window and its main frame
+(`event.senderFrame === mainWindow.webContents.mainFrame`), rejecting or
+ignoring calls from other senders or subframes. `electron/bridge.d.ts` owns the
+complete renderer bridge contract. The bridge is absent in web mode; Electron
+supplies every declared method from its matching preload. Renderer consumers
+and typed test doubles use this single declaration, and `electron/preload.test.ts`
+checks the exposed shape and backup adapter flow. New-window and external
+navigation are denied in the renderer and opened in the system browser under
+`electron/urlPolicy.js`.
+
+Production web/PWA and Electron builds inject a strict
+`<meta http-equiv="Content-Security-Policy">` tag via `vite.config.ts` and
+`electron/csp.js` (`default-src 'self'`, `script-src 'self'`,
+`style-src 'self' 'unsafe-inline' https://fonts.googleapis.com`,
+`font-src 'self' data: https://fonts.gstatic.com`, `img-src 'self' data: blob:`,
+`connect-src 'self' https://api.openai.com`, `worker-src 'self' blob:`,
+`object-src 'none'`, `frame-src 'none'`, `base-uri 'self'`,
+`form-action 'none'`). Electron also attaches a `Content-Security-Policy`
+response header (adding `frame-ancestors 'none'`) to app document/resource URLs
+via `session.defaultSession.webRequest.onHeadersReceived`, and Vite development
+serves the matching dev header allowing local HMR connections and React Refresh
+inline scripts while keeping `img-src 'self' data: blob:`.
 
 The desktop window claims the application identity `com.openaistudio.app`, which
 must stay equal to the packaging `appId`, and sets its own window icon so
@@ -1038,11 +1061,6 @@ inputs request this through a sender-validated, focus-only IPC method; the
 main-process backup directory chooser performs the same recovery in `finally`.
 This prevents Windows native-dialog focus loss from leaving text inputs visibly
 clickable but unable to receive keyboard input.
-
-Electron's Chromium sandbox is currently disabled. This is a verified current
-limitation, not an approved permanent design choice; remediation status is
-unresolved. Until it changes, narrow IPC, renderer identity checks, managed
-filename validation, and strict navigation policy are especially important.
 
 ## Security And Privacy Constraints
 
@@ -1111,8 +1129,8 @@ The following tests are the executable contracts for this specification:
 | Attachment format/MIME/size validation, per-session draft isolation and restoration, chat-deletion confirmation, Markdown transcript export, citation URL safety, and atomic stream-state checkpoints | [utils/attachmentValidation.test.ts](../utils/attachmentValidation.test.ts), [utils/chatDrafts.test.ts](../utils/chatDrafts.test.ts), [utils/chatDeletion.test.ts](../utils/chatDeletion.test.ts), [utils/conversationExport.test.ts](../utils/conversationExport.test.ts), [utils/sourceUrls.test.ts](../utils/sourceUrls.test.ts), and [services/responseStreamState.test.ts](../services/responseStreamState.test.ts) |
 | Daily eligibility, destination read-back, close failure, corruption handling, and three-valid-file retention | [services/backupScheduler.test.ts](../services/backupScheduler.test.ts) |
 | Save versioning, retry, flush, cross-tab coordination, operation ownership, and destructive serialization | [saveQueue.test.ts](../services/saveQueue.test.ts), [workspaceSync.test.ts](../services/workspaceSync.test.ts), [operationRegistry.test.ts](../services/operationRegistry.test.ts), and [serializedOperationQueue.test.ts](../services/serializedOperationQueue.test.ts) |
-| Electron navigation, window isolation, development-server verification, preload bridge contract, close coordination, managed IPC, streamed file publication, and partial cleanup | [urlPolicy.test.js](../electron/urlPolicy.test.js), [devServer.test.js](../electron/devServer.test.js), [main.test.js](../electron/main.test.js), [preload.test.ts](../electron/preload.test.ts), and [backupFiles.test.js](../electron/backupFiles.test.js) |
-| Web/Electron base paths, PWA navigation/manifest caching, and production secret exclusion | [buildPolicy.test.ts](../buildPolicy.test.ts) |
+| Electron navigation, window isolation, CSP, development-server verification, preload bridge contract, close coordination, managed IPC, streamed file publication, and partial cleanup | [urlPolicy.test.js](../electron/urlPolicy.test.js), [csp.test.js](../electron/csp.test.js), [devServer.test.js](../electron/devServer.test.js), [main.test.js](../electron/main.test.js), [preload.test.ts](../electron/preload.test.ts), and [backupFiles.test.js](../electron/backupFiles.test.js) |
+| Web/Electron base paths, HTML CSP, PWA navigation/manifest caching, and production secret exclusion | [buildPolicy.test.ts](../buildPolicy.test.ts) |
 
 Use this table to select tests for affected contracts, not as a checklist for
 every change. [AGENTS.md](../AGENTS.md#definition-of-done) owns completion rules;
@@ -1123,8 +1141,6 @@ browser/PWA, native Electron, or real file-picker behavior.
 
 ## Known Limitations And Unresolved Status
 
-- Electron's Chromium sandbox is disabled. This is current behavior with no
-  approved permanent disposition.
 - The API key is locally persisted without application-level encryption, and
   development/Electron environment keys can be compiled into renderer code.
 - Portable archives are unencrypted and can expose conversation and file data.
