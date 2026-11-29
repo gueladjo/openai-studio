@@ -119,6 +119,77 @@ export class UnsupportedLegacyBackupError extends BackupArchiveError {
   }
 }
 
+export class BackupArchiveReadError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = 'BackupArchiveReadError';
+  }
+}
+
+const toBackupArchiveReadError = (error: unknown): BackupArchiveReadError => (
+  error instanceof BackupArchiveReadError
+    ? error
+    : new BackupArchiveReadError(
+        error instanceof Error ? error.message : String(error),
+        { cause: error }
+      )
+);
+
+// Captures lazy Blob/File I/O failures (for example locked or unhydrated File
+// System Access handles) so callers can distinguish unreadable files from
+// corrupt archive bytes.
+class GuardedBlobReader extends BlobReader {
+  readError: unknown = null;
+
+  override async readUint8Array(offset: number, length: number): Promise<Uint8Array> {
+    try {
+      return await super.readUint8Array(offset, length);
+    } catch (error) {
+      this.readError ??= error;
+      throw error;
+    }
+  }
+
+  override createReadable(
+    options?: Parameters<BlobReader['createReadable']>[0]
+  ): ReadableStream<Uint8Array> {
+    let source: ReadableStream<Uint8Array>;
+    try {
+      source = super.createReadable(options);
+    } catch (error) {
+      this.readError ??= error;
+      throw error;
+    }
+    const reader = source.getReader();
+    return new ReadableStream<Uint8Array>({
+      pull: async controller => {
+        try {
+          const { done, value } = await reader.read();
+          if (done) {
+            reader.releaseLock();
+            controller.close();
+          } else {
+            controller.enqueue(value);
+          }
+        } catch (error) {
+          this.readError ??= error;
+          reader.releaseLock();
+          controller.error(error);
+        }
+      },
+      cancel: async reason => {
+        try {
+          await reader.cancel(reason);
+        } catch {
+          // Ignore secondary cancellation errors.
+        } finally {
+          reader.releaseLock();
+        }
+      }
+    });
+  }
+}
+
 const isRecord = (value: unknown): value is Record<string, unknown> => (
   typeof value === 'object' && value !== null && !Array.isArray(value)
 );
@@ -586,7 +657,8 @@ export const inspectWorkspaceArchive = async (
     throw new BackupArchiveError('The compressed backup exceeds the size limit.');
   }
 
-  const reader = new ZipReader(new BlobReader(archive), {
+  const blobReader = new GuardedBlobReader(archive);
+  const reader = new ZipReader(blobReader, {
     strictness: 'strict'
   });
   try {
@@ -811,7 +883,13 @@ export const inspectWorkspaceArchive = async (
       );
     }
     verifyCounts(manifest, orderedSessions, projects);
-    const archiveHash = await sha256Blob(archive);
+    let archiveHash: string;
+    try {
+      archiveHash = await sha256Blob(archive);
+    } catch (error) {
+      if (options.signal?.aborted) throw error;
+      throw toBackupArchiveReadError(error);
+    }
     return {
       manifest,
       replacement: {
@@ -835,6 +913,12 @@ export const inspectWorkspaceArchive = async (
       }
     };
   } catch (error) {
+    if (options.signal?.aborted) {
+      throw error;
+    }
+    if (blobReader.readError !== null) {
+      throw toBackupArchiveReadError(blobReader.readError);
+    }
     if (error instanceof SyntaxError) {
       throw new BackupArchiveError('A JSON entry in the backup is malformed.');
     }
@@ -867,7 +951,8 @@ export const stageWorkspaceArchiveBlobs = async (
     includedHashes
   );
   if (blobDescriptors.length === 0) return;
-  const reader = new ZipReader(new BlobReader(archive), {
+  const blobReader = new GuardedBlobReader(archive);
+  const reader = new ZipReader(blobReader, {
     strictness: 'strict'
   });
   try {
@@ -890,6 +975,14 @@ export const stageWorkspaceArchiveBlobs = async (
         );
       }
     }
+  } catch (error) {
+    if (signal?.aborted) {
+      throw error;
+    }
+    if (blobReader.readError !== null) {
+      throw toBackupArchiveReadError(blobReader.readError);
+    }
+    throw error;
   } finally {
     await reader.close();
   }

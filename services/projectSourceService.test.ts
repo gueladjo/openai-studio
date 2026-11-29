@@ -692,4 +692,217 @@ describe('project source service', () => {
   ] as const)('classifies remote failures', (error, kind) => {
     expect(classifyProjectSourceError(error).kind).toBe(kind);
   });
+
+  it('throws on transient vector-store verification errors without corrupting a ready index', async () => {
+    const client = createClient();
+    client.vectorStores.retrieve.mockRejectedValueOnce({ status: 503, message: 'Service unavailable.' });
+    const persist = vi.fn(async () => undefined);
+    const state: ProjectRemoteState = {
+      indexes: {
+        [project.id]: {
+          projectId: project.id,
+          apiKeyFingerprint: fingerprint,
+          vectorStoreId: 'vector-1',
+          status: 'ready',
+          usageBytes: 100,
+          files: {
+            [source.id]: {
+              projectSourceId: source.id,
+              openaiFileId: 'file-ready',
+              status: 'ready'
+            }
+          }
+        }
+      },
+      cleanupTombstones: []
+    };
+    const service = new ProjectSourceService('key', client as never);
+
+    await expect(service.reconcile([project], state, fingerprint, persist))
+      .rejects.toMatchObject({ kind: 'retryable', status: 503 });
+    expect(persist).not.toHaveBeenCalled();
+    expect(state.indexes[project.id].status).toBe('ready');
+  });
+
+  it('completes or fails interrupted removing sources during reconcile without promoting them to ready', async () => {
+    const analysisSource: ProjectSource = {
+      ...source,
+      id: 'source-analysis',
+      name: 'data.csv',
+      mimeType: 'text/csv',
+      capability: 'code_interpreter'
+    };
+    const mixedProject = projectFixture({ sources: [source, analysisSource] });
+    const createRemovingState = (): ProjectRemoteState => ({
+      indexes: {
+        [mixedProject.id]: {
+          projectId: mixedProject.id,
+          apiKeyFingerprint: fingerprint,
+          vectorStoreId: 'vector-1',
+          status: 'ready',
+          usageBytes: 100,
+          files: {
+            [source.id]: {
+              projectSourceId: source.id,
+              openaiFileId: 'file-removing-search',
+              status: 'removing'
+            },
+            [analysisSource.id]: {
+              projectSourceId: analysisSource.id,
+              openaiFileId: 'file-removing-analysis',
+              status: 'removing'
+            }
+          }
+        }
+      },
+      cleanupTombstones: []
+    });
+
+    const successClient = createClient();
+    const successService = new ProjectSourceService('key', successClient as never);
+    const cleaned = await successService.reconcile(
+      [mixedProject],
+      createRemovingState(),
+      fingerprint,
+      async () => undefined
+    );
+    expect(successClient.files.delete).toHaveBeenCalledWith('file-removing-search');
+    expect(successClient.files.delete).toHaveBeenCalledWith('file-removing-analysis');
+    expect(successClient.files.retrieve).not.toHaveBeenCalled();
+    expect(successClient.vectorStores.files.retrieve).not.toHaveBeenCalled();
+    expect(cleaned.indexes[mixedProject.id].files[source.id]).toMatchObject({ status: 'failed' });
+    expect(cleaned.indexes[mixedProject.id].files[source.id].openaiFileId).toBeUndefined();
+    expect(cleaned.indexes[mixedProject.id].files[analysisSource.id]).toMatchObject({ status: 'failed' });
+    expect(cleaned.indexes[mixedProject.id].files[analysisSource.id].openaiFileId).toBeUndefined();
+
+    const failClient = createClient();
+    failClient.files.delete.mockRejectedValue({ status: 503, message: 'Delete unavailable.' });
+    const failService = new ProjectSourceService('key', failClient as never);
+    const failed = await failService.reconcile(
+      [mixedProject],
+      createRemovingState(),
+      fingerprint,
+      async () => undefined
+    );
+    expect(failed.indexes[mixedProject.id].files[source.id]).toMatchObject({
+      status: 'failed',
+      openaiFileId: 'file-removing-search',
+      lastError: 'Delete unavailable.'
+    });
+    expect(failed.indexes[mixedProject.id].files[analysisSource.id]).toMatchObject({
+      status: 'failed',
+      openaiFileId: 'file-removing-analysis',
+      lastError: 'Delete unavailable.'
+    });
+  });
+
+  it('preserves another project\'s analysis files when its vector store returns 404 during reconcile', async () => {
+    const client = createClient();
+    client.vectorStores.retrieve.mockImplementation(async id => {
+      if (id === 'vector-other') {
+        throw { status: 404, message: 'No vector store found with id vector-other.' };
+      }
+      return { id, status: 'completed', usage_bytes: 100 };
+    });
+    const otherSearch: ProjectSource = { ...source, id: 'other-search' };
+    const otherAnalysis: ProjectSource = {
+      ...source,
+      id: 'other-analysis',
+      name: 'data.csv',
+      mimeType: 'text/csv',
+      capability: 'code_interpreter'
+    };
+    const other = projectFixture({ id: 'other-project', sources: [otherSearch, otherAnalysis] });
+    const state = createInterruptedState();
+    state.indexes[other.id].files = {
+      [otherSearch.id]: { projectSourceId: otherSearch.id, openaiFileId: 'file-os', status: 'ready' },
+      [otherAnalysis.id]: { projectSourceId: otherAnalysis.id, openaiFileId: 'file-oa', status: 'ready' }
+    };
+    const service = new ProjectSourceService('key', client as never);
+
+    const next = await service.reconcile(
+      [project],
+      state,
+      fingerprint,
+      async () => undefined,
+      [project, other]
+    );
+
+    expect(next.indexes[project.id].files[source.id]).toMatchObject({
+      status: 'ready',
+      openaiFileId: 'file-interrupted'
+    });
+    expect(next.indexes[other.id]).toMatchObject({ status: 'disconnected', usageBytes: 0 });
+    expect(next.indexes[other.id].files[otherSearch.id].status).toBe('failed');
+    expect(next.indexes[other.id].files[otherAnalysis.id]).toMatchObject({
+      status: 'ready',
+      openaiFileId: 'file-oa'
+    });
+  });
+
+  it('does not promote a file_search source to ready if refreshUsage disconnects its own vector store on 404', async () => {
+    const client = createClient();
+    let vector1Calls = 0;
+    client.vectorStores.retrieve.mockImplementation(async id => {
+      if (id === 'vector-1') {
+        vector1Calls += 1;
+        if (vector1Calls >= 2) {
+          throw { status: 404, message: 'Vector store vanished.' };
+        }
+      }
+      return { id, status: 'completed', usage_bytes: 100 };
+    });
+    const service = new ProjectSourceService('key', client as never);
+
+    const reconciled = await service.reconcile(
+      [project],
+      createInterruptedState(),
+      fingerprint,
+      async () => undefined,
+      [project]
+    );
+    expect(reconciled.indexes[project.id]).toMatchObject({
+      status: 'disconnected',
+      usageBytes: 0
+    });
+    expect(reconciled.indexes[project.id].vectorStoreId).toBeUndefined();
+    expect(reconciled.indexes[project.id].files[source.id]).toMatchObject({
+      status: 'failed',
+      openaiFileId: 'file-interrupted'
+    });
+
+    const ingestClient = createClient();
+    let ingestVectorCalls = 0;
+    ingestClient.vectorStores.retrieve.mockImplementation(async id => {
+      if (id === 'vector-1') {
+        ingestVectorCalls += 1;
+        if (ingestVectorCalls >= 2) {
+          throw { status: 404, message: 'Vector store vanished.' };
+        }
+      }
+      return { id, status: 'completed', usage_bytes: 100 };
+    });
+    const ingestState = createInterruptedState();
+    ingestState.indexes[project.id].files = {};
+    let persistedIngestState = ingestState;
+    const ingestService = new ProjectSourceService('key', ingestClient as never);
+    await expect(ingestService.ingestSource({
+      project,
+      source,
+      blob: new Blob(['notes']),
+      state: ingestState,
+      apiKeyFingerprint: fingerprint,
+      persist: async next => { persistedIngestState = next; },
+      projects: [project]
+    })).rejects.toMatchObject({ status: 404 });
+    expect(persistedIngestState.indexes[project.id]).toMatchObject({
+      status: 'disconnected',
+      usageBytes: 0
+    });
+    expect(persistedIngestState.indexes[project.id].vectorStoreId).toBeUndefined();
+    expect(persistedIngestState.indexes[project.id].files[source.id]).toMatchObject({
+      status: 'failed',
+      openaiFileId: 'file-new'
+    });
+  });
 });

@@ -7,10 +7,31 @@ import {
 import { getWorkspaceRevision, readWorkspaceSnapshot } from './storage';
 import {
   BackupArchivePreview,
+  BackupArchiveReadError,
   createWorkspaceArchive,
   inspectWorkspaceArchive,
   UnsupportedArchiveVersionError
 } from './workspaceArchive';
+
+const UNVERIFIED_READ_DOM_ERRORS = new Set([
+  'AbortError',
+  'InvalidStateError',
+  'NotFoundError',
+  'NotReadableError',
+  'SecurityError'
+]);
+
+const isUnverifiedArchiveError = (error: unknown): boolean => (
+  error instanceof UnsupportedArchiveVersionError ||
+  error instanceof BackupArchiveReadError ||
+  (
+    typeof error === 'object' &&
+    error !== null &&
+    'name' in error &&
+    typeof error.name === 'string' &&
+    UNVERIFIED_READ_DOM_ERRORS.has(error.name)
+  )
+);
 
 const BACKUP_PREFERENCES_KEY = 'openai-studio-backup-scheduler-v1';
 export const STARTUP_BACKUP_DELAY_MS = 30_000;
@@ -392,7 +413,7 @@ export class BackupScheduler {
     } catch (error) {
       return {
         ...file,
-        integrity: error instanceof UnsupportedArchiveVersionError
+        integrity: isUnverifiedArchiveError(error)
           ? 'unverified'
           : 'corrupt',
         error: describeError(error)

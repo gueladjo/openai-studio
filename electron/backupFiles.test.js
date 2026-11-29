@@ -102,8 +102,8 @@ describe('Electron managed backup files', () => {
       .rejects.toThrow('The backup folder is unavailable (ENOENT).');
     await expect(manager.cleanupStalePartials())
       .rejects.toThrow('The backup folder is unavailable (ENOENT).');
-    for (const call of [manager.list(), manager.read(filename)]) {
-      await expect(call).rejects.not.toThrow(root);
+    for (const run of [() => manager.list(), () => manager.read(filename)]) {
+      await expect(run()).rejects.not.toThrow(root);
     }
   });
 
@@ -119,5 +119,62 @@ describe('Electron managed backup files', () => {
 
     await reloaded.cleanupStalePartials();
     expect(await fs.readdir(destination)).not.toContain(partial);
+  });
+
+  it('preserves active partials during concurrent stale-partial cleanup', async () => {
+    const stalePartial = '.openai-studio-backup-partial-stale-concurrent';
+    await fs.writeFile(path.join(destination, stalePartial), 'stale');
+    const bytes = Buffer.from('active backup archive bytes');
+    const digest = createHash('sha256').update(bytes).digest('hex');
+
+    const id = await manager.startWrite(filename);
+    await manager.writeChunk(id, bytes.subarray(0, 10));
+    await manager.cleanupStalePartials();
+    expect(await fs.readdir(destination)).not.toContain(stalePartial);
+
+    await manager.writeChunk(id, bytes.subarray(10));
+    await manager.finishWrite(id, bytes.byteLength, digest);
+    expect(Buffer.from(await manager.read(filename)).toString())
+      .toBe('active backup archive bytes');
+  });
+
+  it('refuses destination changes during an active write and cleans up via abortAllWrites', async () => {
+    const otherDestination = path.join(root, 'other-backups');
+    await fs.mkdir(otherDestination);
+
+    const id = await manager.startWrite(filename);
+    await manager.writeChunk(id, Buffer.from('in progress'));
+    await expect(manager.setDestination(otherDestination))
+      .rejects.toThrow('Wait for the current backup write to finish');
+
+    await manager.abortAllWrites();
+    expect(await fs.readdir(destination)).toEqual([]);
+    await expect(manager.writeChunk(id, Buffer.from('late')))
+      .rejects.toThrow('Backup write session is invalid.');
+
+    await manager.setDestination(otherDestination);
+    expect(manager.getStatus()).toBe('connected');
+  });
+
+  it('aborts and removes partial files when finishWrite receives an invalid SHA-256', async () => {
+    const id = await manager.startWrite(filename);
+    await manager.writeChunk(id, Buffer.from('partial'));
+
+    await expect(manager.finishWrite(id, 7, 'not-a-sha256'))
+      .rejects.toThrow('Expected backup SHA-256 is invalid.');
+    expect(await fs.readdir(destination)).toEqual([]);
+  });
+
+  it('rejects oversized backup files before calling fs.readFile', async () => {
+    await fs.writeFile(path.join(destination, filename), 'placeholder');
+    vi.spyOn(fs, 'stat').mockResolvedValueOnce({
+      isFile: () => true,
+      size: 2 * 1024 * 1024 * 1024 + 1
+    });
+    const readFileSpy = vi.spyOn(fs, 'readFile');
+
+    await expect(manager.read(filename))
+      .rejects.toThrow('Backup exceeds the archive size limit.');
+    expect(readFileSpy).not.toHaveBeenCalled();
   });
 });

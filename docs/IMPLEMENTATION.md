@@ -291,11 +291,12 @@ results. A vector-store request without a nonempty source allowlist is rejected
 before the API call. This request-only context does not change persisted formats.
 
 Project deletion confirms chat/source counts and external-backup persistence,
-blocks active responses or source work, clears the merge/restore undo point,
-removes the project and member chats atomically, and publishes the same deletion
-through both manifest slots. Chats never return to standalone history. Remote
-cleanup deletes every project File before the vector store. Cleanup failures
-remain nonportable, visible, and retryable in Settings.
+blocks active responses or source work, removes the project and member chats
+atomically, publishes the same deletion through both manifest slots, and clears
+the merge/restore undo point once the deletion commits so a failed initial
+commit never discards an existing undo point. Chats never return to standalone
+history. Remote cleanup deletes every project File before the vector store.
+Cleanup failures remain nonportable, visible, and retryable in Settings.
 
 API-key editing is staged. When app-managed resources use the old key, saving a
 different key first converts them to cleanup work, completes deletion with the
@@ -446,8 +447,9 @@ multi-object publications, and whole-workspace replacements through one
 nonblocking write queue. Project metadata edits therefore cannot race source
 upload/index status persistence on the same workspace revision. A browser
 revision conflict still relinquishes writer ownership; the single-instance
-Electron renderer remains writer and allows the save queue to retry instead of
-entering an unrecoverable reader state.
+Electron renderer remains writer, resynchronizes the confirmed persisted
+revision on the serialized storage queue, and allows the save queue to retry
+instead of entering an unrecoverable reader state.
 
 Session changes use a one-second trailing save and a five-second maximum wait
 during streaming. Request boundaries save immediately. Settings, custom
@@ -900,9 +902,11 @@ removes the recovery point. Consequently only the latest successful mutation
 is undoable once.
 
 Permanent project deletion is deliberately outside this undo contract. It
-clears the current recovery archive and writes the deletion twice so neither
-alternating manifest can restore the project. External ZIP files are not
-modified.
+writes the deletion twice so neither alternating manifest can restore the
+project, advances the tracked workspace revision after each verified commit so a
+failed second publication reconciles state without desynchronizing later saves,
+and clears the current recovery archive once the deletion commits. External ZIP
+files are not modified.
 
 ## Automatic Backup Contract
 
@@ -926,8 +930,12 @@ sequential backpressured chunks, expected SHA-256 and size verification,
 `fsync`, atomic rename, and final read-back. A failed write removes its partial,
 or the renamed file when read-back fails, without touching unrelated files.
 File-system errors cross IPC as fixed messages carrying only the error code. Destination configuration is restored before
-window creation, but the potentially slow selected-folder scan for stale
-partials runs after the window is created.
+window creation, while the potentially slow selected-folder scan for stale
+partials runs after the window is created and excludes active in-progress
+partials. Changing destinations is refused while a backup write is active, each
+write pins its starting destination, renderer reload/crash or window close
+aborts open writes and unlinks their partials, and managed-file reads check file
+type and the archive size ceiling before loading bytes into memory.
 
 Archive contents are semantically validated once before publication. The
 destination then verifies that its stored size and SHA-256 match those validated

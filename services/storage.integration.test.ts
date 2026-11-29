@@ -605,6 +605,50 @@ describe('storage public contracts', () => {
     await expect(storage.readLocalBlob(handle, localBlob)).resolves.toBeNull();
   });
 
+  it('keeps workspaceRevision synchronized and allows subsequent writes when the second publishTwice manifest fails', async () => {
+    const project = projectFixture({ id: 'project-partial-delete' });
+    const session = {
+      ...createSession('Project member'),
+      projectId: project.id
+    };
+    const revisionBeforeDelete = await storage.writeWorkspaceState(handle, {
+      sessions: [session],
+      projects: [project]
+    });
+    const manifestA = JSON.parse(
+      await fileSystem.readText('data/workspace_manifest_a.json') || '{}'
+    );
+    const manifestB = JSON.parse(
+      await fileSystem.readText('data/workspace_manifest_b.json') || '{}'
+    );
+    const secondCommitSlot = (manifestA.revision ?? -1) > (manifestB.revision ?? -1) ? 'a' : 'b';
+    fileSystem.failNextWrite(new RegExp(`^data/workspace_manifest_${secondCommitSlot}\\.json$`));
+
+    let caughtError: unknown = null;
+    try {
+      await storage.writeWorkspaceState(handle, {
+        sessions: [],
+        projects: []
+      }, { publishTwice: true });
+    } catch (error) {
+      caughtError = error;
+    }
+
+    expect(caughtError).toBeInstanceOf(storage.PartialWorkspacePublishError);
+    expect((caughtError as InstanceType<typeof storage.PartialWorkspacePublishError>).committedRevision)
+      .toBe(revisionBeforeDelete + 1);
+    expect(storage.getWorkspaceRevision()).toBe(revisionBeforeDelete + 1);
+    await expect(readField('projects')).resolves.toEqual([]);
+    await expect(readField('sessions')).resolves.toEqual([]);
+
+    const recoveredRevision = await storage.writeWorkspaceState(handle, {
+      settings: { theme: 'light', apiKey: '' }
+    });
+    expect(recoveredRevision).toBe(revisionBeforeDelete + 2);
+    expect(storage.getWorkspaceRevision()).toBe(revisionBeforeDelete + 2);
+    await expect(readField('settings')).resolves.toEqual({ theme: 'light', apiKey: '' });
+  });
+
   it('turns replaced remote indexes into nonportable cleanup tombstones', async () => {
     const bytes = new Blob(['remote source'], { type: 'text/plain' });
     const localBlob = await storage.storeLocalBlob(handle, bytes, 'text/plain');

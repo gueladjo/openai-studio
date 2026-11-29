@@ -1,3 +1,6 @@
+import { promises as fs } from 'fs';
+import os from 'os';
+import path from 'path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const harness = vi.hoisted(() => {
@@ -318,4 +321,56 @@ describe('Electron main-process policy', () => {
       '../outside.zip'
     )).rejects.toThrow('filename is invalid');
   });
+
+  it.each(['did-start-loading', 'render-process-gone', 'closed'])(
+    'aborts open backup writes and cleans up partial files on %s',
+    async lifecycleEvent => {
+      const root = await fs.mkdtemp(path.join(os.tmpdir(), 'openai-studio-main-backup-'));
+      const userData = path.join(root, 'user-data');
+      const backupsDir = path.join(root, 'backups');
+      await fs.mkdir(userData);
+      await fs.mkdir(backupsDir);
+      harness.app.getPath.mockReturnValue(userData);
+      harness.dialog.showOpenDialog.mockResolvedValueOnce({
+        canceled: false,
+        filePaths: [backupsDir]
+      });
+
+      try {
+        const window = await loadMain();
+        const senderEvent = { sender: window.webContents };
+        const choose = harness.ipcHandleHandlers.get('backup-choose-directory');
+        const startWrite = harness.ipcHandleHandlers.get('backup-write-start');
+        const writeChunk = harness.ipcHandleHandlers.get('backup-write-chunk');
+
+        await expect(choose(senderEvent)).resolves.toBe(true);
+        const writeId = await startWrite(
+          senderEvent,
+          'openai-studio-backup-2026-07-29T12-00-00-000Z-lifecycle_id.zip'
+        );
+        await writeChunk(senderEvent, writeId, new Uint8Array([1, 2, 3]));
+        expect((await fs.readdir(backupsDir)).some(name => name.startsWith('.openai-studio-backup-partial-')))
+          .toBe(true);
+
+        if (lifecycleEvent === 'closed') {
+          window.windowHandlers.get('closed')();
+        } else {
+          window.webContentsHandlers.get(lifecycleEvent)();
+        }
+
+        await vi.waitFor(async () => {
+          expect(await fs.readdir(backupsDir)).toEqual([]);
+        });
+        await expect(writeChunk(senderEvent, writeId, new Uint8Array([4])))
+          .rejects.toThrow(
+            lifecycleEvent === 'closed'
+              ? 'untrusted renderer'
+              : 'Backup write session is invalid.'
+          );
+      } finally {
+        harness.app.getPath.mockReturnValue('/tmp/openai-studio-electron-test');
+        await fs.rm(root, { recursive: true, force: true });
+      }
+    }
+  );
 });

@@ -241,6 +241,7 @@ function createWindow() {
     if (mainWindow === win) {
       mainWindow = null;
     }
+    void backupFileManager.abortAllWrites();
   });
 
   win.on('unresponsive', () => {
@@ -248,12 +249,14 @@ function createWindow() {
   });
   win.webContents.on('render-process-gone', () => {
     rendererGone = true;
+    void backupFileManager.abortAllWrites();
     abandonRendererClose(win);
   });
   // A reload discards the in-flight request; the next close attempt sends a
   // new one to the fresh document.
   win.webContents.on('did-start-loading', () => {
     rendererGone = false;
+    void backupFileManager.abortAllWrites();
     if (closeConfirmed) return;
     closeRequestPending = false;
     appQuitPending = false;

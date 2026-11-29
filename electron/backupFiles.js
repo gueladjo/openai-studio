@@ -55,6 +55,18 @@ export class BackupFileManager {
     this.configurationPath = null;
     this.destinationPath = null;
     this.writes = new Map();
+    this.activePartialPaths = new Set();
+    this.startingWrites = 0;
+    this.finishingWrites = 0;
+    this.abortGeneration = 0;
+  }
+
+  hasActiveWrites() {
+    return (
+      this.startingWrites > 0 ||
+      this.writes.size > 0 ||
+      this.finishingWrites > 0
+    );
   }
 
   async initialize(userDataPath, options = {}) {
@@ -90,8 +102,14 @@ export class BackupFileManager {
     ) {
       throw new Error('Backup destination path is invalid.');
     }
+    if (this.hasActiveWrites()) {
+      throw new Error('Wait for the current backup write to finish before changing the backup folder.');
+    }
     const stat = await withSafeFsErrors('The backup folder', () => fs.stat(destinationPath));
     if (!stat.isDirectory()) throw new Error('Backup destination is not a directory.');
+    if (this.hasActiveWrites()) {
+      throw new Error('Wait for the current backup write to finish before changing the backup folder.');
+    }
     this.destinationPath = destinationPath;
     const temporaryConfiguration = `${this.configurationPath}.tmp`;
     await withSafeFsErrors('The backup configuration', async () => {
@@ -110,18 +128,43 @@ export class BackupFileManager {
     const destination = this.requireDestination();
     const id = randomUUID();
     const partialPath = path.join(destination, `${PARTIAL_PREFIX}${id}`);
-    const handle = await withSafeFsErrors(
-      'The backup folder',
-      () => fs.open(partialPath, 'wx', 0o600)
-    );
-    this.writes.set(id, {
-      filename,
-      partialPath,
-      handle,
-      size: 0,
-      hash: createHash('sha256')
-    });
-    return id;
+    const generation = this.abortGeneration;
+    this.startingWrites += 1;
+    this.activePartialPaths.add(partialPath);
+    let handle;
+    try {
+      handle = await withSafeFsErrors(
+        'The backup folder',
+        () => fs.open(partialPath, 'wx', 0o600)
+      );
+      if (this.abortGeneration !== generation) {
+        try {
+          await handle.close();
+        } catch {
+          // Best-effort close after abort.
+        }
+        try {
+          await fs.unlink(partialPath);
+        } catch {
+          // Best-effort removal after abort.
+        }
+        throw new Error('Backup write session was aborted.');
+      }
+      this.writes.set(id, {
+        filename,
+        destination,
+        partialPath,
+        handle,
+        size: 0,
+        hash: createHash('sha256')
+      });
+      return id;
+    } catch (error) {
+      this.activePartialPaths.delete(partialPath);
+      throw error;
+    } finally {
+      this.startingWrites -= 1;
+    }
   }
 
   async writeChunk(id, chunkValue) {
@@ -133,7 +176,17 @@ export class BackupFileManager {
       await this.abortWrite(id);
       throw new Error('Backup exceeds the archive size limit.');
     }
-    await withSafeFsErrors('The backup file', () => write.handle.write(chunk));
+    let offset = 0;
+    while (offset < chunk.byteLength) {
+      const { bytesWritten } = await withSafeFsErrors(
+        'The backup file',
+        () => write.handle.write(chunk, offset, chunk.byteLength - offset)
+      );
+      if (bytesWritten <= 0) {
+        throw new Error('The backup file could not be written.');
+      }
+      offset += bytesWritten;
+    }
     write.hash.update(chunk);
     write.size += chunk.byteLength;
   }
@@ -141,7 +194,12 @@ export class BackupFileManager {
   async finishWrite(id, expectedSize, expectedSha256) {
     const write = this.writes.get(id);
     if (!write) throw new Error('Backup write session is invalid.');
-    assertSha256(expectedSha256);
+    try {
+      assertSha256(expectedSha256);
+    } catch (error) {
+      await this.abortWrite(id);
+      throw error;
+    }
     if (
       !Number.isSafeInteger(expectedSize) ||
       expectedSize < 0 ||
@@ -151,7 +209,8 @@ export class BackupFileManager {
       throw new Error('Expected backup size is invalid.');
     }
     this.writes.delete(id);
-    const finalPath = path.join(this.requireDestination(), write.filename);
+    this.finishingWrites += 1;
+    const finalPath = path.join(write.destination, write.filename);
     let published = false;
     try {
       await withSafeFsErrors('The backup file', async () => {
@@ -186,6 +245,9 @@ export class BackupFileManager {
         // Already gone.
       }
       throw error;
+    } finally {
+      this.finishingWrites -= 1;
+      this.activePartialPaths.delete(write.partialPath);
     }
   }
 
@@ -194,14 +256,25 @@ export class BackupFileManager {
     if (!write) return;
     this.writes.delete(id);
     try {
-      await write.handle.close();
-    } finally {
+      try {
+        await write.handle.close();
+      } catch {
+        // It may already be closed.
+      }
       try {
         await fs.unlink(write.partialPath);
       } catch {
         // Best-effort removal after an interrupted renderer.
       }
+    } finally {
+      this.activePartialPaths.delete(write.partialPath);
     }
+  }
+
+  async abortAllWrites() {
+    this.abortGeneration += 1;
+    const ids = [...this.writes.keys()];
+    await Promise.allSettled(ids.map(id => this.abortWrite(id)));
   }
 
   async list() {
@@ -228,9 +301,17 @@ export class BackupFileManager {
 
   async read(filename) {
     assertManagedFilename(filename);
+    const filePath = path.join(this.requireDestination(), filename);
+    const stat = await withSafeFsErrors('The backup file', () => fs.stat(filePath));
+    if (!stat.isFile()) {
+      throw new Error('The backup file is unavailable.');
+    }
+    if (stat.size > MAX_ARCHIVE_BYTES) {
+      throw new Error('Backup exceeds the archive size limit.');
+    }
     const data = await withSafeFsErrors(
       'The backup file',
-      () => fs.readFile(path.join(this.requireDestination(), filename))
+      () => fs.readFile(filePath)
     );
     if (data.byteLength > MAX_ARCHIVE_BYTES) {
       throw new Error('Backup exceeds the archive size limit.');
@@ -247,16 +328,19 @@ export class BackupFileManager {
   }
 
   async cleanupStalePartials() {
-    if (!this.destinationPath) return;
+    const destination = this.destinationPath;
+    if (!destination) return;
     const entries = await withSafeFsErrors(
       'The backup folder',
-      () => fs.readdir(this.destinationPath, { withFileTypes: true })
+      () => fs.readdir(destination, { withFileTypes: true })
     );
     await Promise.all(entries
       .filter(entry => entry.isFile() && entry.name.startsWith(PARTIAL_PREFIX))
       .map(async entry => {
+        const partialPath = path.join(destination, entry.name);
+        if (this.activePartialPaths.has(partialPath)) return;
         try {
-          await fs.unlink(path.join(this.destinationPath, entry.name));
+          await fs.unlink(partialPath);
         } catch (error) {
           console.warn(
             `Failed to remove stale backup partial ${entry.name}: ${serializeError(error)}`

@@ -261,6 +261,88 @@ describe('backup scheduler', () => {
       .toHaveLength(2);
   });
 
+  it('keeps lazy-unreadable File System Access backups unverified and never deletes them during rotation', async () => {
+    const destination = new MemoryBackupDestination();
+    const lazyFilename =
+      'openai-studio-backup-2026-07-27T09-00-00-000Z-lazy_unreadable.zip';
+    const midStreamFilename =
+      'openai-studio-backup-2026-07-28T09-00-00-000Z-midstream_unreadable.zip';
+    const makeReadError = () => new DOMException(
+      'The requested file could not be read, typically due to permission problems.',
+      'NotReadableError'
+    );
+    const wrapUnreadable = (blob: Blob): Blob => {
+      blob.arrayBuffer = async () => {
+        throw makeReadError();
+      };
+      blob.stream = () => new ReadableStream({
+        pull(controller) {
+          controller.error(makeReadError());
+        }
+      });
+      const originalSlice = blob.slice.bind(blob);
+      blob.slice = (...args: Parameters<Blob['slice']>) => wrapUnreadable(originalSlice(...args));
+      return blob;
+    };
+    const lazyBlob = new Blob([new Uint8Array(128)], { type: 'application/zip' });
+    destination.files.set(lazyFilename, wrapUnreadable(lazyBlob));
+
+    // Also verify a valid archive whose bytes become unreadable mid-inspection
+    // (after the central directory is read) stays unverified rather than corrupt.
+    const validZip = await createNewerVersionArchive();
+    const midStreamBlob = new Blob([await validZip.arrayBuffer()], { type: 'application/zip' });
+    let reads = 0;
+    const wrapMidStreamFailure = (blob: Blob): Blob => {
+      const originalArrayBuffer = blob.arrayBuffer.bind(blob);
+      blob.arrayBuffer = async () => {
+        reads += 1;
+        if (reads >= 2) throw makeReadError();
+        return originalArrayBuffer();
+      };
+      blob.stream = () => new ReadableStream({
+        pull(controller) {
+          controller.error(makeReadError());
+        }
+      });
+      const originalSlice = blob.slice.bind(blob);
+      blob.slice = (...args: Parameters<Blob['slice']>) => wrapMidStreamFailure(originalSlice(...args));
+      return blob;
+    };
+    destination.files.set(midStreamFilename, wrapMidStreamFailure(midStreamBlob));
+
+    const deleteSpy = vi.spyOn(destination, 'delete');
+    const scheduler = createScheduler(destination);
+
+    await scheduler.refresh();
+    expect(scheduler.currentState.backups).toMatchObject([
+      {
+        filename: midStreamFilename,
+        integrity: 'unverified',
+        error: expect.stringContaining('could not be read')
+      },
+      {
+        filename: lazyFilename,
+        integrity: 'unverified',
+        error: expect.stringContaining('could not be read')
+      }
+    ]);
+
+    for (let index = 0; index < 4; index += 1) {
+      harness.revision += 1;
+      vi.setSystemTime(new Date(`2026-08-0${index + 1}T09:00:00`));
+      await scheduler.backUpNow();
+    }
+
+    expect(destination.files.has(lazyFilename)).toBe(true);
+    expect(destination.files.has(midStreamFilename)).toBe(true);
+    expect(deleteSpy).not.toHaveBeenCalledWith(lazyFilename);
+    expect(deleteSpy).not.toHaveBeenCalledWith(midStreamFilename);
+    expect(scheduler.currentState.backups.filter(item => item.integrity === 'valid'))
+      .toHaveLength(3);
+    expect(scheduler.currentState.backups.filter(item => item.integrity === 'unverified'))
+      .toHaveLength(2);
+  });
+
   it('surfaces a due close-time backup failure to the close handshake', async () => {
     const destination = new MemoryBackupDestination();
     const scheduler = new BackupScheduler({

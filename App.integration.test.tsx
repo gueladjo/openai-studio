@@ -23,6 +23,7 @@ import {
   type Project,
   type ProjectEdit,
   type ProjectRemoteState,
+  type ProjectSource,
   type ResolvedProjectContext,
   type Session,
   type SystemInstruction
@@ -67,6 +68,7 @@ interface CapturedProjectHomeProps {
   sessions: Session[];
   busySourceIds: ReadonlySet<string>;
   sourceWorkBusy: boolean;
+  error?: string | null;
   onUpdate: (projectId: string, changes: ProjectEdit) => void;
   onNewChat: () => void;
   onAddSources: (files: File[]) => void;
@@ -99,6 +101,17 @@ interface GenerateResult {
 }
 
 const mocks = vi.hoisted(() => ({
+  PartialWorkspacePublishError: class PartialWorkspacePublishError extends Error {
+    readonly committedRevision: number;
+    constructor(committedRevision: number, cause: unknown) {
+      const detail = cause instanceof Error ? cause.message : String(cause);
+      super(
+        `The workspace change committed at revision ${committedRevision}, but the second manifest publication failed: ${detail}`
+      );
+      this.name = 'PartialWorkspacePublishError';
+      this.committedRevision = committedRevision;
+    }
+  },
   WorkspaceRevisionConflictError: class WorkspaceRevisionConflictError extends Error {},
   apiKey: 'workspace-key',
   bundledApiKey: '',
@@ -245,6 +258,7 @@ vi.mock('./services/workspaceSync', () => ({
 }));
 
 vi.mock('./services/storage', () => ({
+  PartialWorkspacePublishError: mocks.PartialWorkspacePublishError,
   WorkspaceRevisionConflictError: mocks.WorkspaceRevisionConflictError,
   getAttachmentDataUrl: mocks.getAttachmentDataUrl,
   getStorageHandle: mocks.getStorageHandle,
@@ -2084,17 +2098,30 @@ describe('App workspace and request lifecycle', () => {
     expect(mocks.mergeWorkspaceArchive).not.toHaveBeenCalled();
   });
 
-  it('keeps Electron writable and allows retry after a revision conflict', async () => {
+  it('keeps Electron writable, resynchronizes revision, and succeeds on retry after a revision conflict', async () => {
     window.electronAPI = createElectronBridgeMock();
     await renderApp();
     await finishInitialization();
     await drainInitialSaves();
 
-    mocks.writeWorkspaceState
-      .mockRejectedValueOnce(
-        new mocks.WorkspaceRevisionConflictError('Simulated local write collision.')
-      )
-      .mockImplementation(async () => ++mocks.currentRevision);
+    let trackedRevision = mocks.currentRevision;
+    let diskRevision = mocks.currentRevision + 1;
+    mocks.synchronizeWorkspaceRevision.mockImplementation(async () => {
+      trackedRevision = diskRevision;
+      mocks.currentRevision = diskRevision;
+      return diskRevision;
+    });
+    mocks.writeWorkspaceState.mockImplementation(async () => {
+      if (trackedRevision !== diskRevision) {
+        throw new mocks.WorkspaceRevisionConflictError(
+          `Expected revision ${trackedRevision}, found ${diskRevision}.`
+        );
+      }
+      diskRevision += 1;
+      trackedRevision = diskRevision;
+      mocks.currentRevision = diskRevision;
+      return diskRevision;
+    });
 
     await act(async () => {
       getSidebarProps().onNewProject();
@@ -2109,6 +2136,7 @@ describe('App workspace and request lifecycle', () => {
       'This workspace is open for editing in another tab.'
     );
     expect(mocks.coordinator.relinquishWriter).not.toHaveBeenCalled();
+    expect(mocks.synchronizeWorkspaceRevision).toHaveBeenCalled();
     const retry = Array.from(container.querySelectorAll('button')).find(
       button => button.textContent?.includes('Retry now')
     );
@@ -2326,5 +2354,160 @@ describe('App workspace and request lifecycle', () => {
       response.resolve(completedResult('Late completion.'));
       await response.promise;
     });
+  });
+
+  it('preserves the internal recovery archive if permanent project deletion fails before commit', async () => {
+    const project = projectFixture({ id: 'project-fail-delete', name: 'Keep Me' });
+    mocks.loadedProjects = [project];
+    mocks.loadedSessions = [
+      { ...createSession('session-project', 'Project Chat'), projectId: project.id },
+      createSession('session-standalone', 'Standalone Chat')
+    ];
+
+    await renderApp();
+    await finishInitialization();
+    await drainInitialSaves();
+
+    await act(async () => {
+      getSidebarProps().onSelectProject(project.id);
+    });
+    await flushMicrotasks();
+    mocks.writeWorkspaceState.mockRejectedValueOnce(new Error('Disk full before commit.'));
+
+    await act(async () => {
+      getProjectHomeProps().onDeleteProject();
+      await Promise.resolve();
+    });
+    await flushMicrotasks();
+
+    expect(mocks.clearInternalRecoveryArchive).not.toHaveBeenCalled();
+    expect(getSidebarProps().projects.map(item => item.id)).toEqual([project.id]);
+    expect(getSidebarProps().sessions.some(session => session.projectId === project.id)).toBe(true);
+    expect(getProjectHomeProps().error).toContain('Disk full before commit.');
+  });
+
+  it('reconciles UI state and clears the recovery archive when project deletion fails only on the second manifest publish', async () => {
+    const project = projectFixture({ id: 'project-partial', name: 'Partial Delete' });
+    mocks.loadedProjects = [project];
+    mocks.loadedSessions = [
+      { ...createSession('session-project', 'Project Chat'), projectId: project.id },
+      createSession('session-standalone', 'Standalone Chat')
+    ];
+
+    await renderApp();
+    await finishInitialization();
+    await drainInitialSaves();
+
+    await act(async () => {
+      getSidebarProps().onSelectProject(project.id);
+    });
+    await flushMicrotasks();
+    mocks.writeWorkspaceState.mockRejectedValueOnce(
+      new mocks.PartialWorkspacePublishError(9, new Error('Second slot write failed.'))
+    );
+
+    await act(async () => {
+      getProjectHomeProps().onDeleteProject();
+      await Promise.resolve();
+    });
+    await flushMicrotasks();
+
+    expect(mocks.clearInternalRecoveryArchive).toHaveBeenCalledTimes(1);
+    expect(mocks.coordinator.publishUpdate).toHaveBeenCalledWith(9);
+    expect(getSidebarProps().projects).toEqual([]);
+    expect(getSidebarProps().sessions.some(session => session.projectId === project.id)).toBe(false);
+  });
+
+  it('passes all workspace projects to reconcile and keeps failed reconciliation retryable on reopen', async () => {
+    const source: ProjectSource = {
+      id: 'source-unindexed',
+      name: 'notes.txt',
+      mimeType: 'text/plain',
+      byteSize: 5,
+      localBlob: { sha256: 'c'.repeat(64), byteSize: 5, mimeType: 'text/plain' },
+      capability: 'file_search',
+      addedAt: 1
+    };
+    const project = projectFixture({ id: 'project-open', name: 'Open Project', sources: [source] });
+    const otherProject = projectFixture({ id: 'project-other', name: 'Other Project' });
+    mocks.loadedProjects = [project, otherProject];
+    mocks.readLocalBlob.mockResolvedValue(new Blob(['notes'], { type: 'text/plain' }));
+    mocks.projectSourceReconcile
+      .mockRejectedValueOnce(new Error('Service unavailable.'))
+      .mockImplementation(async (_projects: Project[], state: ProjectRemoteState) => state);
+    mocks.projectSourceIngest
+      .mockRejectedValueOnce(new Error('Transient upload failure.'))
+      .mockImplementation(async ({ state, source: uploaded }: { state: ProjectRemoteState; source: ProjectSource }) => ({
+        ...state,
+        indexes: {
+          [project.id]: {
+            projectId: project.id,
+            apiKeyFingerprint: 'fp',
+            vectorStoreId: 'vector-1',
+            status: 'ready',
+            usageBytes: 5,
+            files: {
+              [uploaded.id]: {
+                projectSourceId: uploaded.id,
+                openaiFileId: 'file-1',
+                status: 'ready'
+              }
+            }
+          }
+        }
+      }));
+
+    await renderApp();
+    await finishInitialization();
+    await drainInitialSaves();
+
+    // First open: reconcile throws transiently -> must remain retryable.
+    await act(async () => {
+      getSidebarProps().onSelectProject(project.id);
+    });
+    await flushMicrotasks(12);
+    expect(mocks.projectSourceReconcile).toHaveBeenCalledTimes(1);
+    expect(mocks.projectSourceReconcile).toHaveBeenLastCalledWith(
+      [expect.objectContaining({ id: project.id })],
+      expect.anything(),
+      expect.any(String),
+      expect.any(Function),
+      [
+        expect.objectContaining({ id: project.id }),
+        expect.objectContaining({ id: otherProject.id })
+      ]
+    );
+
+    // Switch away and reopen: reconcile runs again, then initial auto-index fails -> still retryable.
+    await act(async () => {
+      getSidebarProps().onSelectSession('session-a');
+    });
+    await act(async () => {
+      getSidebarProps().onSelectProject(project.id);
+    });
+    await flushMicrotasks(24);
+    expect(mocks.projectSourceReconcile).toHaveBeenCalledTimes(2);
+    expect(mocks.projectSourceIngest).toHaveBeenCalledTimes(1);
+
+    // Switch away and reopen a third time: succeeds and caches dedupeKey.
+    await act(async () => {
+      getSidebarProps().onSelectSession('session-a');
+    });
+    await act(async () => {
+      getSidebarProps().onSelectProject(project.id);
+    });
+    await flushMicrotasks(24);
+    expect(mocks.projectSourceReconcile).toHaveBeenCalledTimes(3);
+    expect(mocks.projectSourceIngest).toHaveBeenCalledTimes(2);
+
+    // Fourth open: now completed, so dedupeKey prevents redundant reconciliation.
+    await act(async () => {
+      getSidebarProps().onSelectSession('session-a');
+    });
+    await act(async () => {
+      getSidebarProps().onSelectProject(project.id);
+    });
+    await flushMicrotasks(12);
+    expect(mocks.projectSourceReconcile).toHaveBeenCalledTimes(3);
   });
 });

@@ -444,6 +444,13 @@ export class ProjectSourceService {
         }
         next = await this.refreshUsage(next, apiKeyFingerprint, persist, projects);
         index = next.indexes[project.id];
+        if (!index.vectorStoreId || index.status === 'disconnected') {
+          throw new ProjectSourceServiceError(
+            'The project search index is unavailable; retry this source.',
+            'retryable',
+            404
+          );
+        }
         if (await this.rejectOverLimitSource(next, project.id, source.id, persist)) {
           uploadedFileId = undefined;
           throw new ProjectSourceServiceError(INDEXED_USAGE_LIMIT_MESSAGE, 'quota');
@@ -524,9 +531,11 @@ export class ProjectSourceService {
     projects: Project[],
     state: ProjectRemoteState,
     apiKeyFingerprint: string,
-    persist: PersistRemoteState
+    persist: PersistRemoteState,
+    allProjects: Project[] = projects
   ): Promise<ProjectRemoteState> {
     let next = cloneState(state);
+    let mutated = false;
     for (const project of projects) {
       let index = next.indexes[project.id];
       if (!index || index.apiKeyFingerprint !== apiKeyFingerprint) continue;
@@ -536,21 +545,51 @@ export class ProjectSourceService {
           index.usageBytes = vectorStore.usage_bytes;
           index.status = vectorStore.status === 'completed' ? 'ready' : 'creating';
           index.lastVerifiedAt = Date.now();
+          mutated = true;
         } catch (error) {
-          if (classifyProjectSourceError(error).status === 404) {
-            disconnectMissingVectorStore(index, searchSourceIds(index, projects));
+          const classified = classifyProjectSourceError(error);
+          if (classified.status === 404) {
+            disconnectMissingVectorStore(index, searchSourceIds(index, allProjects));
+            mutated = true;
           } else {
-            index.status = 'failed';
+            if (mutated) {
+              await this.publish(next, persist);
+            }
+            throw classified;
           }
         }
       }
       for (const source of project.sources) {
         const file = index.files[source.id];
         if (!file || file.status === 'ready' || file.status === 'failed') continue;
+        if (file.status === 'removing') {
+          mutated = true;
+          if (!file.openaiFileId) {
+            index.files[source.id] = remoteFile(source.id, 'failed', {
+              lastError: 'Remote cleanup was interrupted before a File ID was saved.'
+            });
+            continue;
+          }
+          try {
+            await this.deleteFile(file.openaiFileId);
+            index.files[source.id] = remoteFile(source.id, 'failed', {
+              lastError: 'Interrupted retry cleanup finished; retry this source to re-index.'
+            });
+          } catch (error) {
+            const classified = classifyProjectSourceError(error);
+            index.files[source.id] = remoteFile(source.id, 'failed', {
+              openaiFileId: file.openaiFileId,
+              indexedUsageBytes: file.indexedUsageBytes,
+              lastError: classified.message
+            });
+          }
+          continue;
+        }
         if (!file.openaiFileId) {
           index.files[source.id] = remoteFile(source.id, 'failed', {
             lastError: 'Remote upload was interrupted before a File ID was saved.'
           });
+          mutated = true;
           continue;
         }
         try {
@@ -560,8 +599,12 @@ export class ProjectSourceService {
               { vector_store_id: index.vectorStoreId }
             );
             if (remote.status === 'completed') {
-              next = await this.refreshUsage(next, apiKeyFingerprint, persist, projects);
+              next = await this.refreshUsage(next, apiKeyFingerprint, persist, allProjects);
               index = next.indexes[project.id];
+              mutated = true;
+              if (!index.vectorStoreId || index.status === 'disconnected') {
+                continue;
+              }
               if (await this.rejectOverLimitSource(next, project.id, source.id, persist)) {
                 continue;
               }
@@ -579,9 +622,18 @@ export class ProjectSourceService {
                 lastError: remote.last_error?.message
               }
             );
-          } else {
+            mutated = true;
+          } else if (source.capability === 'code_interpreter') {
             await this.client.files.retrieve(file.openaiFileId);
             index.files[source.id] = { ...file, status: 'ready' };
+            mutated = true;
+          } else {
+            index.files[source.id] = remoteFile(source.id, 'failed', {
+              openaiFileId: file.openaiFileId,
+              indexedUsageBytes: file.indexedUsageBytes,
+              lastError: 'The project search index is unavailable; retry this source.'
+            });
+            mutated = true;
           }
         } catch (error) {
           const classified = classifyProjectSourceError(error);
@@ -590,6 +642,7 @@ export class ProjectSourceService {
             indexedUsageBytes: file.indexedUsageBytes,
             lastError: classified.message
           });
+          mutated = true;
         }
       }
     }

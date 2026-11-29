@@ -39,6 +39,7 @@ import {
   synchronizeWorkspaceRevision,
   getWorkspaceRevision,
   clearInternalRecoveryArchive,
+  PartialWorkspacePublishError,
   WorkspaceRevisionConflictError,
   WorkspaceState,
   AppSettings,
@@ -427,6 +428,24 @@ function App() {
   const forceImmediateSessionSaveRef = useRef(false);
   const skipNextSessionEffectSaveRef = useRef(false);
 
+  const handleRevisionConflict = useCallback(async (
+    handle: FileSystemDirectoryHandle,
+    error: unknown
+  ): Promise<void> => {
+    if (!(error instanceof WorkspaceRevisionConflictError)) return;
+    if (window.electronAPI) {
+      try {
+        await synchronizeWorkspaceRevision(handle);
+      } catch {
+        // Preserve the original conflict so retries can recover once storage is readable.
+      }
+      return;
+    }
+    workspaceCanWriteRef.current = false;
+    setIsWorkspaceReadOnly(true);
+    workspaceCoordinatorRef.current?.relinquishWriter();
+  }, []);
+
   const persistSaveKey = useCallback(async (key: SaveKey): Promise<void> => {
     const handle = dirHandleRef.current;
     if (!handle || !isWorkspaceLoadedRef.current) {
@@ -449,14 +468,10 @@ function App() {
       workspaceCoordinatorRef.current?.publishUpdate(revision);
       void backupSchedulerRef.current?.evaluate().catch(() => undefined);
     } catch (error) {
-      if (error instanceof WorkspaceRevisionConflictError && !window.electronAPI) {
-        workspaceCanWriteRef.current = false;
-        setIsWorkspaceReadOnly(true);
-        workspaceCoordinatorRef.current?.relinquishWriter();
-      }
+      await handleRevisionConflict(handle, error);
       throw error;
     }
-  }, []);
+  }, [handleRevisionConflict]);
 
   const getSaveQueue = useCallback((): VersionedSaveQueue<SaveKey> => {
     if (!saveQueueRef.current || saveQueueRef.current.isDisposed) {
@@ -1185,6 +1200,7 @@ function App() {
         projectRemoteState: state
       });
     } catch (error) {
+      await handleRevisionConflict(handle, error);
       // Batch ingestion and key switching may handle this error inside their task.
       projectOperationOwnerRef.current!.reportFailure(error);
       throw error;
@@ -1251,19 +1267,23 @@ function App() {
   const indexProjectSources = async (
     operation: ProjectOperation,
     projectId: string,
-    entries: Array<{ source: ProjectSource; loadBlob: () => Promise<Blob> }>
+    entries: Array<{ source: ProjectSource; loadBlob: () => Promise<Blob> }>,
+    options: { throwOnError?: boolean } = {}
   ): Promise<void> => {
-    let lastError: string | null = null;
+    let lastError: unknown = null;
     for (const { source, loadBlob } of entries) {
-      const blob = await loadBlob();
       try {
+        const blob = await loadBlob();
         await indexProjectSourceNow(operation, projectId, source, blob);
       } catch (error) {
         if (isAbortError(error)) throw error;
-        lastError = getErrorMessage(error);
+        lastError = error;
       }
     }
-    setProjectActionError(lastError);
+    setProjectActionError(lastError ? getErrorMessage(lastError) : null);
+    if (lastError && options.throwOnError) {
+      throw lastError;
+    }
   };
 
   const addProjectSources = (projectId: string, files: File[]) => {
@@ -1400,10 +1420,16 @@ function App() {
             )
           };
         }
-        const revision = await writeWorkspaceState(handle, {
-          projects: nextProjects,
-          projectRemoteState: nextRemoteState
-        });
+        let revision: number;
+        try {
+          revision = await writeWorkspaceState(handle, {
+            projects: nextProjects,
+            projectRemoteState: nextRemoteState
+          });
+        } catch (error) {
+          await handleRevisionConflict(handle, error);
+          throw error;
+        }
         assertProjectOperationCurrent(operation);
         updateProjectsState(nextProjects);
         commitProjectRemoteState(nextRemoteState, true);
@@ -1458,13 +1484,30 @@ function App() {
           ]
         };
         memberSessions.forEach(session => invalidateSessionOperations(session.id));
-        await clearInternalRecoveryArchive(handle);
+        let committedRevision: number;
+        let partialPublishError: PartialWorkspacePublishError | null = null;
+        try {
+          committedRevision = await writeWorkspaceState(handle, {
+            sessions: nextSessions,
+            projects: nextProjects,
+            projectRemoteState: nextRemoteState
+          }, { publishTwice: true });
+        } catch (error) {
+          if (error instanceof PartialWorkspacePublishError) {
+            committedRevision = error.committedRevision;
+            partialPublishError = error;
+          } else {
+            await handleRevisionConflict(handle, error);
+            throw error;
+          }
+        }
         assertProjectOperationCurrent(operation);
-        const revision = await writeWorkspaceState(handle, {
-          sessions: nextSessions,
-          projects: nextProjects,
-          projectRemoteState: nextRemoteState
-        }, { publishTwice: true });
+        let recoveryClearError: unknown = null;
+        try {
+          await clearInternalRecoveryArchive(handle);
+        } catch (error) {
+          recoveryClearError = error;
+        }
         assertProjectOperationCurrent(operation);
         updateSessionsState(nextSessions);
         updateProjectsState(nextProjects);
@@ -1476,12 +1519,30 @@ function App() {
         )) {
           updateCurrentSessionId(nextSessions[0]?.id || null);
         }
-        workspaceCoordinatorRef.current?.publishUpdate(revision);
+        workspaceCoordinatorRef.current?.publishUpdate(committedRevision);
+        let cleanupError: unknown = null;
         try {
           await runTombstoneCleanup(operation, nextRemoteState, tombstone);
         } catch (error) {
           if (isAbortError(error)) throw error;
-          setProjectActionError(`Project deletion pending: ${getErrorMessage(error)}`);
+          cleanupError = error;
+        }
+        if (partialPublishError || recoveryClearError) {
+          projectOperationOwnerRef.current!.reportFailure(
+            partialPublishError || recoveryClearError
+          );
+        }
+        if (partialPublishError || recoveryClearError || cleanupError) {
+          const messages = [
+            ...(partialPublishError ? [getErrorMessage(partialPublishError)] : []),
+            ...(recoveryClearError
+              ? [`Undo recovery archive could not be cleared: ${getErrorMessage(recoveryClearError)}`]
+              : []),
+            ...(cleanupError
+              ? [`Project deletion pending: ${getErrorMessage(cleanupError)}`]
+              : [])
+          ];
+          setProjectActionError(messages.join(' '));
         }
       })
     );
@@ -1671,26 +1732,29 @@ function App() {
         dedupeKey: reconciliationKey
       },
       async operation => {
+        const currentProject = projectsRef.current.find(item => item.id === project.id);
+        if (!currentProject) return;
         const service = new ProjectSourceService(effectiveApiKey);
         const reconciled = await service.reconcile(
-          [project],
+          [currentProject],
           projectRemoteStateRef.current,
           fingerprint,
-          state => persistRemoteState(operation, state)
+          state => persistRemoteState(operation, state),
+          projectsRef.current
         );
         setRemoteStateForOperation(operation, reconciled);
-        const unindexedSources = project.sources.filter(source => (
+        const unindexedSources = currentProject.sources.filter(source => (
           source.capability !== 'direct_attachment' &&
-          !projectRemoteStateRef.current.indexes[project.id]?.files[source.id]
+          !projectRemoteStateRef.current.indexes[currentProject.id]?.files[source.id]
         ));
-        await indexProjectSources(operation, project.id, unindexedSources.map(source => ({
+        await indexProjectSources(operation, currentProject.id, unindexedSources.map(source => ({
           source,
           loadBlob: async () => {
             const blob = await readProjectSourceBlob(source);
             assertProjectOperationCurrent(operation);
             return blob;
           }
-        })));
+        })), { throwOnError: true });
       }
     );
     void pending?.catch(reportProjectError);

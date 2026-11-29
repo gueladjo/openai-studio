@@ -65,6 +65,20 @@ export class WorkspaceRevisionConflictError extends Error {
   }
 }
 
+export class PartialWorkspacePublishError extends Error {
+  readonly committedRevision: number;
+
+  constructor(committedRevision: number, cause: unknown) {
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    super(
+      `The workspace change committed at revision ${committedRevision}, but the second manifest publication failed: ${detail}`,
+      { cause }
+    );
+    this.name = 'PartialWorkspacePublishError';
+    this.committedRevision = committedRevision;
+  }
+}
+
 const isElectronDesktop = (): boolean => (
   typeof window !== 'undefined' && Boolean(window.electronAPI)
 );
@@ -335,13 +349,13 @@ const readPersistedWorkspaceRevision = async (
 
 // Resynchronization is the load and cross-tab reconciliation path, so it
 // re-verifies every generation's content instead of trusting the cache.
-export const synchronizeWorkspaceRevision = async (
+export const synchronizeWorkspaceRevision = (
   dirHandle: FileSystemDirectoryHandle
-): Promise<number> => {
+): Promise<number> => workspaceWriteQueue.enqueue(async () => {
   clearValidatedWorkspaceGenerations();
   workspaceRevision = await readPersistedWorkspaceRevision(dirHandle);
   return workspaceRevision;
-};
+}, { blocksInteractions: false });
 
 export const getWorkspaceRevision = (): number => {
   if (workspaceRevision === null) {
@@ -591,18 +605,25 @@ const writeWorkspaceStateNow = async (
     projectRemoteState
   });
   validateWorkspaceReferences(data);
-  let committed = await createWorkspaceGenerationStore(dirHandle).commit(
+  const store = createWorkspaceGenerationStore(dirHandle);
+  let committed = await store.commit(
     workspaceRevision,
     data
   );
-  if (options.publishTwice) {
-    committed = await createWorkspaceGenerationStore(dirHandle).commit(
-      committed.manifest.revision,
-      data
-    );
-  }
   workspaceGenerationCache = committed;
   workspaceRevision = committed.manifest.revision;
+  if (options.publishTwice) {
+    try {
+      committed = await store.commit(
+        committed.manifest.revision,
+        data
+      );
+      workspaceGenerationCache = committed;
+      workspaceRevision = committed.manifest.revision;
+    } catch (error) {
+      throw new PartialWorkspacePublishError(committed.manifest.revision, error);
+    }
+  }
   return committed.manifest.revision;
 };
 
