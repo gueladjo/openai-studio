@@ -12,28 +12,19 @@ import type {
 } from 'openai/resources/responses/responses';
 
 export enum ModelId {
-  GPT_6_2_ASTRA = 'gpt-6.2-astra',
+  GPT_6_3_ASTRA = 'gpt-6.3-astra',
   GPT_6_2_SOL = 'gpt-6.2-sol',
   GPT_6_ASTRA = 'gpt-6-astra',
   GPT_6_1_SOL = 'gpt-6.1-sol',
   GPT_6_1_TERRA = 'gpt-6.1-terra',
   GPT_6_LUNA = 'gpt-6-luna',
   GPT_5_5 = 'gpt-5.5',
-  GPT_5_NANO = 'gpt-5-nano',
-  GPT_O3 = 'o3',
 }
 
 export type ReasoningEffortFlagship = 'none' | 'low' | 'medium' | 'high' | 'xhigh';
 export type ReasoningEffortAstra = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 export type ReasoningEffortGPT56 = ReasoningEffortFlagship | 'max';
-export type ReasoningEffortNano = 'minimal' | 'low' | 'medium' | 'high';
-export type ReasoningEffortO3 = 'low' | 'medium' | 'high';
-export type ReasoningEffort =
-  | ReasoningEffortAstra
-  | ReasoningEffortGPT56
-  | ReasoningEffortFlagship
-  | ReasoningEffortNano
-  | ReasoningEffortO3;
+export type ReasoningEffort = ReasoningEffortGPT56;
 export type TextVerbosity = 'low' | 'medium' | 'high';
 
 export interface ModelConfig {
@@ -303,7 +294,7 @@ export type OpenAIResponsesUsage = ResponseUsage;
 export type OpenAIPromptCacheDiagnostics = NonNullable<Response['prompt_cache_diagnostics']>;
 
 export const DEFAULT_CONFIG: ChatConfig = {
-  model: ModelId.GPT_6_2_ASTRA,
+  model: ModelId.GPT_6_3_ASTRA,
   reasoningEffort: 'max',
   textVerbosity: 'medium',
   promptCaching: true,

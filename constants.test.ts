@@ -175,10 +175,10 @@ describe('normalizeChatConfig', () => {
 });
 
 describe('model catalog', () => {
-  it('defaults new chats to GPT-6.2 Astra with Max reasoning', () => {
-    expect(DEFAULT_CONFIG.model).toBe(ModelId.GPT_6_2_ASTRA);
+  it('defaults new chats to GPT-6.3 Astra with Max reasoning', () => {
+    expect(DEFAULT_CONFIG.model).toBe(ModelId.GPT_6_3_ASTRA);
     expect(DEFAULT_CONFIG.reasoningEffort).toBe('max');
-    expect(MODEL_CONFIGS[ModelId.GPT_6_2_ASTRA].defaultReasoningEffort).toBe('max');
+    expect(MODEL_CONFIGS[ModelId.GPT_6_3_ASTRA].defaultReasoningEffort).toBe('max');
   });
 
   it('contains every ModelId exactly once with a valid default effort', () => {
@@ -193,28 +193,24 @@ describe('model catalog', () => {
   });
 
   it('tracks the context window for each model', () => {
-    expect(MODEL_CONFIGS[ModelId.GPT_6_2_ASTRA].contextWindowTokens).toBe(1_050_000);
+    expect(MODEL_CONFIGS[ModelId.GPT_6_3_ASTRA].contextWindowTokens).toBe(1_050_000);
     expect(MODEL_CONFIGS[ModelId.GPT_6_2_SOL].contextWindowTokens).toBe(1_050_000);
     expect(MODEL_CONFIGS[ModelId.GPT_6_ASTRA].contextWindowTokens).toBe(1_050_000);
     expect(MODEL_CONFIGS[ModelId.GPT_6_1_SOL].contextWindowTokens).toBe(1_050_000);
     expect(MODEL_CONFIGS[ModelId.GPT_6_1_TERRA].contextWindowTokens).toBe(1_050_000);
     expect(MODEL_CONFIGS[ModelId.GPT_6_LUNA].contextWindowTokens).toBe(1_050_000);
     expect(MODEL_CONFIGS[ModelId.GPT_5_5].contextWindowTokens).toBe(1_050_000);
-    expect(MODEL_CONFIGS[ModelId.GPT_5_NANO].contextWindowTokens).toBe(400_000);
-    expect(MODEL_CONFIGS[ModelId.GPT_O3].contextWindowTokens).toBe(200_000);
   });
 
-  it('orders the picker with GPT-6.2 models first and Luna between Terra and GPT-5.5', () => {
+  it('puts GPT-6.3 Astra first and Luna between Terra and GPT-5.5 in the picker', () => {
     expect(MODELS.map(model => model.id)).toEqual([
-      ModelId.GPT_6_2_ASTRA,
+      ModelId.GPT_6_3_ASTRA,
       ModelId.GPT_6_2_SOL,
       ModelId.GPT_6_ASTRA,
       ModelId.GPT_6_1_SOL,
       ModelId.GPT_6_1_TERRA,
       ModelId.GPT_6_LUNA,
-      ModelId.GPT_5_5,
-      ModelId.GPT_5_NANO,
-      ModelId.GPT_O3
+      ModelId.GPT_5_5
     ]);
   });
 

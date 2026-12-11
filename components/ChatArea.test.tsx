@@ -60,27 +60,27 @@ describe('ChatArea context window usage', () => {
     const lunaHtml = renderToStaticMarkup(
       <ContextWindowUsage session={createSessionWithUsage(ModelId.GPT_6_LUNA, 150_000, 50_000)} />
     );
-    const o3Html = renderToStaticMarkup(
-      <ContextWindowUsage session={createSessionWithUsage(ModelId.GPT_O3, 150_000, 50_000)} />
+    const fullHtml = renderToStaticMarkup(
+      <ContextWindowUsage session={createSessionWithUsage(ModelId.GPT_6_LUNA, 1_000_000, 50_000)} />
     );
 
     expect(solHtml).toContain('20% used');
     expect(solHtml).toContain('· 210K / 1.05M');
     expect(lunaHtml).toContain('19% used');
     expect(lunaHtml).toContain('· 200K / 1.05M');
-    expect(o3Html).toContain('100% used');
-    expect(o3Html).toContain('· 200K / 200K');
+    expect(fullHtml).toContain('100% used');
+    expect(fullHtml).toContain('· 1.05M / 1.05M');
   });
 
   it('shows an empty context window before the first completed request', () => {
     const html = renderToStaticMarkup(
-      <ContextWindowUsage session={createSessionWithUsage(ModelId.GPT_5_NANO)} />
+      <ContextWindowUsage session={createSessionWithUsage(ModelId.GPT_6_LUNA)} />
     );
 
     expect(html).toContain('0% used');
     expect(html).toContain('>Context</span>');
-    expect(html).toContain('· 0 / 400K');
-    expect(html).toContain('GPT-5 Nano has a 400,000 token context window.');
+    expect(html).toContain('· 0 / 1.05M');
+    expect(html).toContain('GPT-6 Luna has a 1,050,000 token context window.');
   });
 });
 
@@ -469,8 +469,8 @@ describe('ChatArea conversation header', () => {
   const renderChat = (project?: { name: string; icon: 'health' }): string => (
     renderToStaticMarkup(
       <ChatArea
-        session={createSessionWithUsage(ModelId.GPT_5_NANO)}
-        availableSessionIds={['session-gpt-5-nano']}
+        session={createSessionWithUsage(ModelId.GPT_6_LUNA)}
+        availableSessionIds={['session-gpt-6-luna']}
         onEditUserMessage={async () => true}
         onSendMessage={async () => true}
         onStopGenerating={() => undefined}
@@ -694,8 +694,8 @@ describe('ChatArea composer', () => {
   } = {}) => {
     const element = (
       <ChatArea
-        session={createSessionWithUsage(ModelId.GPT_5_NANO)}
-        availableSessionIds={['session-gpt-5-nano']}
+        session={createSessionWithUsage(ModelId.GPT_6_LUNA)}
+        availableSessionIds={['session-gpt-6-luna']}
         onEditUserMessage={async () => true}
         onSendMessage={onSendMessage}
         onStopGenerating={() => undefined}
@@ -736,7 +736,7 @@ describe('ChatArea composer', () => {
     expect(onSendMessage).not.toHaveBeenCalled();
 
     await pressEnter(textarea);
-    expect(onSendMessage).toHaveBeenCalledWith('session-gpt-5-nano', 'こんにちは', []);
+    expect(onSendMessage).toHaveBeenCalledWith('session-gpt-6-luna', 'こんにちは', []);
   });
 
   it('shows a live preview URL for image drafts under StrictMode', async () => {

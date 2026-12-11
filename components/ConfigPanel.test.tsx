@@ -250,7 +250,7 @@ describe('ConfigPanel', () => {
   });
 
   it.each([
-    { model: ModelId.GPT_6_2_ASTRA, name: 'GPT-6.2 Astra', fallback: 'max' },
+    { model: ModelId.GPT_6_3_ASTRA, name: 'GPT-6.3 Astra', fallback: 'max' },
     { model: ModelId.GPT_6_2_SOL, name: 'GPT-6.2 Sol', fallback: 'medium' },
     { model: ModelId.GPT_6_ASTRA, name: 'GPT-6 Astra', fallback: 'max' }
   ])('selects $name with its model-specific reasoning options', async ({ model, name, fallback }) => {

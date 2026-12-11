@@ -1983,7 +1983,7 @@ export const generateChatTitle = async (
 
   try {
     const payload: OpenAIResponsesConfig = {
-      model: ModelId.GPT_5_NANO,
+      model: ModelId.GPT_6_LUNA,
       instructions: TITLE_GENERATION_INSTRUCTIONS,
       input: [
         { role: 'user', content: content || 'Analysis request' }
@@ -1993,7 +1993,7 @@ export const generateChatTitle = async (
         verbosity: 'low'
       },
       reasoning: {
-        effort: 'minimal'
+        effort: 'none'
       },
       store: true
     };

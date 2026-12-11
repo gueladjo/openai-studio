@@ -822,7 +822,7 @@ describe('App workspace and request lifecycle', () => {
       role: 'assistant',
       status: 'error',
       model: DEFAULT_CONFIG.model,
-      modelName: 'GPT-6.2 Astra',
+      modelName: 'GPT-6.3 Astra',
       reasoningEffort: DEFAULT_CONFIG.reasoningEffort
     });
   });
@@ -872,7 +872,7 @@ describe('App workspace and request lifecycle', () => {
     expect(mocks.writeWorkspaceState).not.toHaveBeenCalled();
   });
 
-  it('starts the first chat with GPT-6.2 Astra and Max reasoning', async () => {
+  it('starts the first chat with GPT-6.3 Astra and Max reasoning', async () => {
     mocks.loadedSessions = [];
     await renderApp();
     await finishInitialization();
@@ -882,9 +882,54 @@ describe('App workspace and request lifecycle', () => {
     });
 
     expect(getChatAreaProps().session?.config).toMatchObject({
-      model: ModelId.GPT_6_2_ASTRA,
+      model: ModelId.GPT_6_3_ASTRA,
       reasoningEffort: 'max'
     });
+  });
+
+  it.each([
+    {
+      oldModel: 'gpt-6.2-astra', oldName: 'GPT-6.2 Astra', oldEffort: 'high',
+      model: ModelId.GPT_6_3_ASTRA, reasoningEffort: 'high'
+    },
+    {
+      oldModel: 'gpt-5-nano', oldName: 'GPT-5 Nano', oldEffort: 'minimal',
+      model: ModelId.GPT_6_LUNA, reasoningEffort: 'medium'
+    },
+    {
+      oldModel: 'o3', oldName: 'o3', oldEffort: 'low',
+      model: ModelId.GPT_6_2_SOL, reasoningEffort: 'low'
+    }
+  ])('upgrades loaded $oldName chats and preserves historical answer labels', async ({
+    oldModel, oldName, oldEffort, model, reasoningEffort
+  }) => {
+    const savedAnswer: Message = {
+      id: 'assistant-1',
+      role: 'assistant',
+      content: 'A saved answer.',
+      model: oldModel,
+      modelName: oldName,
+      reasoningEffort: oldEffort,
+      timestamp: 1
+    };
+    const savedSession = createSession('session-a', 'Saved chat', [savedAnswer]);
+    savedSession.config = chatConfig({
+      model: oldModel as ModelId,
+      reasoningEffort: oldEffort,
+      textVerbosity: 'low',
+      promptCaching: false
+    });
+    mocks.loadedSessions = [savedSession];
+
+    await renderApp();
+    await finishInitialization();
+
+    const expectedSession = {
+      ...savedSession,
+      config: { ...savedSession.config, model, reasoningEffort }
+    };
+    expect(getChatAreaProps().session).toEqual(expectedSession);
+    expect(getPersistedSessionWrites().at(-1)).toEqual([expectedSession]);
   });
 
   it('creates chats from the last used configuration across projects and standalone chats', async () => {
@@ -901,7 +946,7 @@ describe('App workspace and request lifecycle', () => {
       systemInstructionId: 'instruction-1'
     });
     mocks.loadedSessions[1].projectId = project.id;
-    mocks.loadedSessions[1].config = chatConfig({ model: ModelId.GPT_5_NANO });
+    mocks.loadedSessions[1].config = chatConfig({ model: ModelId.GPT_6_LUNA });
     await renderApp();
     await finishInitialization();
     await drainInitialSaves();
@@ -930,7 +975,7 @@ describe('App workspace and request lifecycle', () => {
       !session.projectId && session.id !== 'session-a'
     ));
     expect(standaloneChat?.config).toEqual(loadedConfig('session-b'));
-    expect(standaloneChat?.config.model).toBe(ModelId.GPT_5_NANO);
+    expect(standaloneChat?.config.model).toBe(ModelId.GPT_6_LUNA);
   });
 
   it.each([
@@ -1331,7 +1376,7 @@ describe('App workspace and request lifecycle', () => {
         status: 'complete',
         openaiResponseId: 'resp-complete',
         promptCacheDiagnostics: { type: 'cache_miss', reason: 'tools_changed', cache_missed_tokens: 2000 },
-        modelName: 'GPT-6.2 Astra'
+        modelName: 'GPT-6.3 Astra'
       })
     ]);
     expect(sessionA?.messages.at(-1)?.content).not.toContain(
@@ -1573,7 +1618,7 @@ describe('App workspace and request lifecycle', () => {
     expect(failedSession?.messages.at(-1)).toMatchObject({
       content: 'Useful partial output.\n\nError: Connection lost.',
       status: 'error',
-      modelName: 'GPT-6.2 Astra'
+      modelName: 'GPT-6.3 Astra'
     });
   });
 
@@ -1667,7 +1712,7 @@ describe('App workspace and request lifecycle', () => {
       }],
       thinking: 'Unflushed reasoning.',
       status: 'stopped',
-      modelName: 'GPT-6.2 Astra'
+      modelName: 'GPT-6.3 Astra'
     });
 
     await act(async () => {

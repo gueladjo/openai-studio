@@ -8,8 +8,6 @@ import {
   ReasoningEffortAstra,
   ReasoningEffortFlagship,
   ReasoningEffortGPT56,
-  ReasoningEffortNano,
-  ReasoningEffortO3,
   TextVerbosity,
   WebSearchContextSize,
   WebSearchOptions,
@@ -26,15 +24,13 @@ export const APP_VERSION = __APP_VERSION__;
 export const REASONING_EFFORT_ASTRA: ReasoningEffortAstra[] = ['low', 'medium', 'high', 'xhigh', 'max'];
 export const REASONING_EFFORT_FLAGSHIP: ReasoningEffortFlagship[] = ['none', 'low', 'medium', 'high', 'xhigh'];
 export const REASONING_EFFORT_GPT_5_6: ReasoningEffortGPT56[] = ['none', 'low', 'medium', 'high', 'xhigh', 'max'];
-export const REASONING_EFFORT_NANO: ReasoningEffortNano[] = ['minimal', 'low', 'medium', 'high'];
-export const REASONING_EFFORT_O3: ReasoningEffortO3[] = ['low', 'medium', 'high'];
 
 export const MODEL_CONFIGS: Record<ModelId, ModelConfig> = {
-  [ModelId.GPT_6_2_ASTRA]: {
-    id: ModelId.GPT_6_2_ASTRA,
+  [ModelId.GPT_6_3_ASTRA]: {
+    id: ModelId.GPT_6_3_ASTRA,
     supportsPromptCacheDiagnostics: true,
     supportsPromptCacheControl: true,
-    name: 'GPT-6.2 Astra',
+    name: 'GPT-6.3 Astra',
     knowledgeCutoff: 'May 18, 2026',
     contextWindowTokens: 1_050_000,
     supportsVerbosity: true,
@@ -104,29 +100,21 @@ export const MODEL_CONFIGS: Record<ModelId, ModelConfig> = {
     supportsVerbosity: true,
     reasoningOptions: REASONING_EFFORT_FLAGSHIP,
     defaultReasoningEffort: 'medium'
-  },
-  [ModelId.GPT_5_NANO]: {
-    id: ModelId.GPT_5_NANO,
-    name: 'GPT-5 Nano',
-    knowledgeCutoff: 'May 31, 2024',
-    contextWindowTokens: 400_000,
-    supportsVerbosity: true,
-    reasoningOptions: REASONING_EFFORT_NANO,
-    defaultReasoningEffort: 'medium'
-  },
-  [ModelId.GPT_O3]: {
-    id: ModelId.GPT_O3,
-    name: 'o3',
-    knowledgeCutoff: 'June 1, 2024',
-    contextWindowTokens: 200_000,
-    supportsVerbosity: false,
-    reasoningOptions: REASONING_EFFORT_O3,
-    defaultReasoningEffort: 'medium'
   }
 };
 
 // Picker order is the declaration order of MODEL_CONFIGS.
 export const MODELS = Object.values(MODEL_CONFIGS);
+
+const MODEL_REPLACEMENTS = new Map<string, ModelId>([
+  ['gpt-6.2-astra', ModelId.GPT_6_3_ASTRA],
+  ['gpt-5.6-sol', ModelId.GPT_6_1_SOL],
+  ['gpt-6-sol', ModelId.GPT_6_1_SOL],
+  ['gpt-5.6-luna', ModelId.GPT_6_LUNA],
+  ['gpt-5.6-terra', ModelId.GPT_6_1_TERRA],
+  ['gpt-5-nano', ModelId.GPT_6_LUNA],
+  ['o3', ModelId.GPT_6_2_SOL]
+]);
 
 export const TEXT_VERBOSITY: TextVerbosity[] = ['low', 'medium', 'high'];
 export const WEB_SEARCH_CONTEXT_SIZES: WebSearchContextSize[] = [
@@ -196,13 +184,7 @@ export const normalizeWebSearchOptions = (value: unknown): WebSearchOptions => {
 };
 
 export const getModelConfig = (model: ModelId | string): ModelConfig => {
-  const migratedModel = (model === 'gpt-5.6-sol' || model === 'gpt-6-sol')
-    ? ModelId.GPT_6_1_SOL
-    : model === 'gpt-5.6-luna'
-      ? ModelId.GPT_6_LUNA
-      : model === 'gpt-5.6-terra'
-        ? ModelId.GPT_6_1_TERRA
-        : model;
+  const migratedModel = MODEL_REPLACEMENTS.get(model) ?? model;
   return MODEL_CONFIGS[migratedModel as ModelId] || MODEL_CONFIGS[DEFAULT_CONFIG.model];
 };
 
