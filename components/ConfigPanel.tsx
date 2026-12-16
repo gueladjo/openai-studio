@@ -280,11 +280,6 @@ export const ConfigPanel: React.FC<ConfigPanelProps> = ({
           options={reasoningOptions.map(option => ({ value: option, label: option }))}
           onChange={option => onChange({ ...config, reasoningEffort: option })}
         />
-        {selectedReasoningEffort === 'persistent' && (
-          <p className="text-xs leading-5 text-ink-2">
-            Next send only. Persistent can run for up to 24 hours and may increase token costs.
-          </p>
-        )}
       </section>
 
       {modelConfig.supportsVerbosity && (

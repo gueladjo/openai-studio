@@ -124,6 +124,11 @@ interface ChatAreaProps {
 const AUTO_SCROLL_THRESHOLD_PX = 120;
 const PROMPT_INPUT_MIN_HEIGHT_PX = 44;
 const PROMPT_INPUT_MAX_HEIGHT_PX = 220;
+const RUN_STATUS_LABELS: Partial<Record<RunStatus, string>> = {
+  queued: 'Queued',
+  reconnecting: 'Reconnecting…',
+  cancelling: 'Cancelling…'
+};
 
 const resizePromptTextarea = (textarea: HTMLTextAreaElement): void => {
   textarea.style.height = `${PROMPT_INPUT_MIN_HEIGHT_PX}px`;
@@ -1857,6 +1862,8 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
 
   const canShareConversation = session.messages.length > 0;
   const canSend = !readOnly && (Boolean(inputValue.trim()) || attachments.length > 0);
+  const runStatusLabel = runStatus && RUN_STATUS_LABELS[runStatus];
+  const runDeadline = session.pendingRequest?.deadline;
   const modelConfig = getModelConfig(session.config.model);
   const enabledTools = [
     session.config.tools.webSearch ? 'Web' : null,
@@ -1975,20 +1982,17 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
               </div>
             </Callout>
           )}
-          {isLoading && runStatus && runStatus !== 'disconnected' && (
+          {isLoading && runStatus && runStatus !== 'disconnected' && (runStatusLabel || runDeadline) ? (
             <div role="status" className="px-1 text-xs text-ink-2">
-              {session.messages.at(-1)?.reasoningEffort === 'persistent' && 'Persistent · '}
-              {runStatus === 'queued' && 'Queued'}
-              {runStatus === 'running' && 'Running in background'}
-              {runStatus === 'reconnecting' && 'Reconnecting…'}
-              {runStatus === 'cancelling' && 'Cancelling…'}
-              {session.pendingRequest?.deadline && (
-                <span> · Deadline {new Date(session.pendingRequest.deadline).toLocaleString(undefined, {
+              {[
+                latestMessage?.reasoningEffort === 'persistent' && 'Persistent',
+                runStatusLabel,
+                runDeadline && `Deadline ${new Date(runDeadline).toLocaleString(undefined, {
                   dateStyle: 'medium', timeStyle: 'short'
-                })}</span>
-              )}
+                })}`
+              ].filter(Boolean).join(' · ')}
             </div>
-          )}
+          ) : null}
           {attachmentError && (
             <Callout role="alert" tone="danger" icon={AlertCircle}>{attachmentError}</Callout>
           )}

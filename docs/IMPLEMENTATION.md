@@ -93,7 +93,8 @@ After startup or a writer change, it retrieves pending runs by ID. It converts
 requests missing an ID to retryable failures. Reader tabs leave pending runs
 alone. A recovered run keeps the original assistant ID, model label, effort,
 and partial output until the terminal response replaces that checkpoint.
-The composer reports queued, running, reconnecting, and cancelling states.
+The composer shows Stop while a run is active and reports queued, reconnecting,
+and cancelling states, along with the deadline when available.
 If contact is lost, the chat stays busy. Reconnect checks the same response,
 Stop can retry cancellation, and confirmed Stop tracking releases the chat
 without cancelling the remote run. Chat deletion asks
@@ -149,7 +150,7 @@ The selection is transient and applies to the next launched send, edited
 resend, retry, or regeneration. Switching chats or models clears it. An
 assistant message records `persistent` in its effort snapshot. Saved chat
 preferences, new chat inheritance, and configuration normalization use fixed
-efforts. The picker explains the 24-hour window and possible token costs.
+efforts. The README describes the 24-hour window and possible token costs.
 
 GPT-6.1 Sol replaces GPT-6 Sol in the picker and API requests, uses the April 30,
 2026 knowledge cutoff and 1,050,000-token context window, and supports Low,

@@ -23,7 +23,7 @@ rules, task routing, and verification commands.
   Studio returns to the previous effort when the request starts. Switching
   chats or models clears the selection. [Persistent reasoning](https://developers.openai.com/api/docs/guides/persistent-reasoning)
   is in beta, can run for up to 24 hours, and may increase token costs.
-  The composer shows run status and the local deadline when OpenAI reports it.
+  The composer shows Stop during a run and the local deadline when OpenAI reports it.
   If time runs out, the answer shows a deadline notice and any partial output.
 - **Chat settings → Prompt caching** toggles caching on GPT-5.6 and GPT-6 models.
   It starts on; turn it off to avoid cache-write costs for short chats. The choice

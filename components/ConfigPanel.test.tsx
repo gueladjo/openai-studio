@@ -283,15 +283,12 @@ describe('ConfigPanel', () => {
     expect(Boolean(getButton('persistent'))).toBe(model === ModelId.GPT_6_3_ASTRA);
   });
 
-  it('offers Persistent beside Max and explains its one-send cost and deadline', async () => {
+  it('offers Persistent beside Max and allows it to be selected', async () => {
     await renderPanel();
     const persistent = getButton('persistent')!;
     expect(persistent.previousElementSibling?.textContent).toBe('max');
     await act(async () => persistent.click());
     expect(persistent.getAttribute('aria-checked')).toBe('true');
-    expect(container.textContent).toContain('Next send only');
-    expect(container.textContent).toContain('24 hours');
-    expect(container.textContent).toContain('token costs');
   });
 
   it('replaces Sol in the picker and normalizes effort when selecting GPT-6.1 Sol', async () => {

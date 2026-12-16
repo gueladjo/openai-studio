@@ -697,10 +697,12 @@ describe('ChatArea composer', () => {
 
   const renderComposer = async ({
     onSendMessage = vi.fn(async () => true),
-    strictMode = false
+    strictMode = false,
+    chatProps = {}
   }: {
     onSendMessage?: (sessionId: string, content: string, attachments: File[]) => Promise<boolean>;
     strictMode?: boolean;
+    chatProps?: Partial<React.ComponentProps<typeof ChatArea>>;
   } = {}) => {
     const element = (
       <ChatArea
@@ -716,6 +718,7 @@ describe('ChatArea composer', () => {
         onShareConversation={() => undefined}
         apiKey=""
         isLoading={false}
+        {...chatProps}
       />
     );
     return view.render(strictMode ? <React.StrictMode>{element}</React.StrictMode> : element);
@@ -734,6 +737,34 @@ describe('ChatArea composer', () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it('shows Stop without a separate status for a running response', async () => {
+    const onStopGenerating = vi.fn();
+    const container = await renderComposer({
+      chatProps: { isLoading: true, runStatus: 'running', onStopGenerating }
+    });
+
+    expect(container.querySelector('[role="status"]')).toBeNull();
+    const stopButton = container.querySelector<HTMLButtonElement>('[aria-label="Stop generating"]')!;
+    await act(async () => stopButton.click());
+    expect(onStopGenerating).toHaveBeenCalledOnce();
+  });
+
+  it('shows the deadline for a running Persistent response', async () => {
+    const container = await renderComposer({
+      chatProps: {
+        isLoading: true,
+        runStatus: 'running',
+        session: sessionFixture({
+          messages: [{ role: 'assistant', content: '', timestamp: 1, reasoningEffort: 'persistent' }],
+          pendingRequest: { id: 'request-1', userMessageId: 'user-1', createdAt: 1, deadline: 86_400_001 }
+        })
+      }
+    });
+
+    expect(container.querySelector('[role="status"]')?.textContent).toMatch(/^Persistent · Deadline /);
+    expect(container.querySelector('[aria-label="Stop generating"]')).not.toBeNull();
   });
 
   it('ignores Enter while an IME composition is in progress', async () => {
