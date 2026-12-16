@@ -58,6 +58,35 @@ for setup and user workflows. Keep tool-specific files as links to this guidance
 - Use concise imperative commit subjects. For non-trivial changes, include
   motivation, material decisions, and validation in the body.
 
+## Release from WSL to GitHub Pages and this Windows PC
+
+On this machine, releasing the current commit means pushing it to `origin/main`,
+publishing the web app, and updating the existing per-user Windows installation.
+Use the version already in that commit. Version bumps, tags, and GitHub Release
+uploads are separate operations. GitHub network access and Windows interop may
+require sandbox escalation in a managed session.
+
+1. Pin the commit SHA and check that the build inputs match it. Run the full test
+   suite in WSL with Linux Node.js and the locked dependencies, then push the SHA
+   to `origin/main` and verify the remote ref.
+2. Use the [GitHub Pages workflow](README.md#web-and-pwa) from WSL. For a
+   deployment commit that names the source SHA, run `npm run build:web` followed
+   by `npm exec -- gh-pages -d dist -m "Deploy <short SHA>"`. Check the live
+   HTML, referenced JavaScript bundle, manifest, and service worker against
+   `dist/` at [the Pages site](https://gueladjo.github.io/openai-studio/).
+3. Export the same SHA with `git archive`. From WSL, use `wslpath -w` to pass the
+   archive to Windows `powershell.exe`, and extract it into a fresh Windows
+   `%TEMP%` folder. Use Windows Node.js and `npm.cmd` there. Clear
+   `OPENAI_API_KEY`, run `npm.cmd ci` and `npm.cmd run build:electron`, and check
+   the bundle for embedded keys. Package locally with
+   `.\node_modules\.bin\electron-builder.cmd --win nsis --x64 --publish never`.
+4. After verifying Pages, find the existing installation in the Windows uninstall
+   registry (normally `%LOCALAPPDATA%\Programs\openai-studio`). Close the app
+   gracefully if open, then run `release\OpenAI Studio Setup <version>.exe` with
+   `/S /currentuser`. Compare the installed `resources\app.asar` SHA-256 with
+   the copy in `release\win-unpacked` and smoke-test the installed app with a
+   temporary `--user-data-dir`.
+
 ## Definition of done
 
 | Change | Validation |
