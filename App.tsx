@@ -2388,13 +2388,16 @@ function App() {
         apiKey,
         { signal: operation.controller.signal }
       );
-      if (!isOperationCurrent(operation)) return;
+      if (!newTitle || !isOperationCurrent(operation)) return;
 
-      updateSessionsState(prev => prev.map(session => (
+      const next = updateSessionsState(prev => prev.map(session => (
         session.id === targetSessionId
           ? { ...session, title: newTitle }
           : session
       )));
+      forceImmediateSessionSaveRef.current = false;
+      syncedSessionsRef.current = next;
+      scheduleSave('sessions', true);
     } catch (error) {
       if (!isAbortError(error)) {
         console.warn('Failed to apply generated chat title:', error);

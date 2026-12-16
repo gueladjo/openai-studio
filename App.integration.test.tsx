@@ -1577,6 +1577,52 @@ describe('App workspace and request lifecycle', () => {
     }
   );
 
+  it('persists a late title if the page hides as soon as it arrives', async () => {
+    const title = createDeferred<string>();
+    mocks.generateChatTitle.mockReturnValue(title.promise);
+    mocks.generateResponse.mockResolvedValue(completedResult('First answer'));
+    await renderApp();
+    await finishInitialization();
+    await act(async () => {
+      await getChatAreaProps().onSendMessage('session-a', 'First question', []);
+    });
+    await drainInitialSaves();
+    expect(getChatAreaProps().session?.title).toBe('First question');
+    expect(getChatAreaProps().session?.messages.at(-1)?.content).toBe('First answer');
+
+    await act(async () => {
+      title.resolve('Generated topic');
+      await title.promise;
+      window.dispatchEvent(new Event('pagehide'));
+    });
+
+    expect(getChatAreaProps().session?.title).toBe('Generated topic');
+    expect(getPersistedSessionWrites().at(-1)?.find(session => session.id === 'session-a'))
+      .toMatchObject({
+        title: 'Generated topic',
+        messages: [
+          expect.objectContaining({ content: 'First question' }),
+          expect.objectContaining({ content: 'First answer', status: 'complete' })
+        ]
+      });
+  });
+
+  it('keeps the prompt-based title when the title request returns no title', async () => {
+    mocks.generateChatTitle.mockResolvedValue(undefined);
+    mocks.generateResponse.mockResolvedValue(completedResult());
+    await renderApp();
+    await finishInitialization();
+    await act(async () => {
+      await getChatAreaProps().onSendMessage('session-a', 'First question', []);
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    await flushMicrotasks();
+
+    expect(getChatAreaProps().session?.title).toBe('First question');
+    expect(getPersistedSessionWrites().at(-1)?.find(session => session.id === 'session-a')?.title)
+      .toBe('First question');
+  });
+
   it('refreshes the first-prompt title and ignores a late title from the discarded prompt', async () => {
     const oldTitle = createDeferred<string>();
     const newTitle = createDeferred<string>();

@@ -2071,9 +2071,9 @@ export const generateChatTitle = async (
   content: string,
   providedApiKey?: string,
   options: { signal?: AbortSignal } = {}
-): Promise<string> => {
+): Promise<string | undefined> => {
   const apiKey = resolveOpenAIApiKey(providedApiKey);
-  if (!apiKey) return 'New Chat';
+  if (!apiKey) return undefined;
 
   const openai = new OpenAI({
     apiKey: apiKey,
@@ -2102,26 +2102,26 @@ export const generateChatTitle = async (
       options.signal ? { signal: options.signal } : undefined
     );
 
-    let title = '';
-    const responseOutput = Array.isArray(response.output) ? response.output : undefined;
-
-    if (responseOutput) {
-      for (const item of responseOutput) {
-        if (item.type === 'message') {
-          title += getResponseOutputMessageContent(item);
+    let title = response.output_text;
+    if (typeof title !== 'string') {
+      title = '';
+      if (Array.isArray(response.output)) {
+        for (const item of response.output) {
+          if (item.type === 'message') {
+            title += getResponseOutputMessageContent(item);
+          }
         }
+      } else {
+        title = getLegacyStringProperty(response, 'content') || '';
       }
-    } else {
-      if (response.output_text) title = response.output_text;
-      else title = getLegacyStringProperty(response, 'content') || '';
     }
 
-    return normalizeChatTitle(title) || 'New Chat';
+    return normalizeChatTitle(title) || undefined;
   } catch (error) {
     if (isAbortRejection(error)) {
       throw error;
     }
     console.warn('Failed to generate title:', error);
-    return content.slice(0, 30) + (content.length > 30 ? '...' : '');
+    return undefined;
   }
 };

@@ -854,7 +854,20 @@ describe('OpenAI request contracts', () => {
     });
     const longTitle = await generateChatTitle('A detailed retirement question', 'title-key');
     expect(longTitle).toBe('Roth and Traditional IRA Contribution Limits and Tax Rules');
-    expect(longTitle.length).toBeLessThanOrEqual(60);
+    expect(longTitle?.length).toBeLessThanOrEqual(60);
+  });
+
+  it('returns no title when the response has no title text or the request fails', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      createResponseMock.mockResolvedValueOnce({ output: [], output_text: '' });
+      await expect(generateChatTitle('First question', 'title-key')).resolves.toBeUndefined();
+
+      createResponseMock.mockRejectedValueOnce(new Error('Title unavailable'));
+      await expect(generateChatTitle('First question', 'title-key')).resolves.toBeUndefined();
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it('rejects incomplete or unsuccessful generated-file downloads', async () => {
