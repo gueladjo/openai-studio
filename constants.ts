@@ -28,6 +28,7 @@ export const REASONING_EFFORT_GPT_5_6: ReasoningEffortGPT56[] = ['none', 'low', 
 export const MODEL_CONFIGS: Record<ModelId, ModelConfig> = {
   [ModelId.GPT_6_3_ASTRA]: {
     id: ModelId.GPT_6_3_ASTRA,
+    supportsPersistentReasoning: true,
     supportsPromptCacheDiagnostics: true,
     supportsPromptCacheControl: true,
     name: 'GPT-6.3 Astra',

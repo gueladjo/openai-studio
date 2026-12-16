@@ -239,6 +239,20 @@ describe('portable workspace archive', () => {
     expect(await archive.text()).not.toContain('must-not-leave-device');
   });
 
+  it('leaves active run ownership in the local workspace', async () => {
+    const session = structuredClone(sessions[0]);
+    session.messages.forEach(message => { message.requestId = 'req'; });
+    session.messages[1].status = 'streaming';
+    session.pendingRequest = {
+      id: 'req', userMessageId: 'message-1', assistantMessageId: 'message-2',
+      createdAt: 1, responseId: 'resp_active'
+    };
+    const archive = await createWorkspaceArchive({ ...snapshot, sessions: [session] }, { reason: 'manual' });
+    const inspected = await inspectWorkspaceArchive(archive);
+    expect(inspected.replacement.sessions[0].pendingRequest?.responseId).toBeUndefined();
+    expect(session.pendingRequest.responseId).toBe('resp_active');
+  });
+
   it('round-trips portable projects and excludes the remote source registry', async () => {
     const projects = [projectFixture({
       id: 'project-archive',

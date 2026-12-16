@@ -422,6 +422,13 @@ const shouldStoreWithoutCompression = (mimeType = ''): boolean => (
   )
 );
 
+// A portable transcript must never authorize retrieval or cancellation of a live run.
+const withoutBackgroundRun = (session: Session): Session => {
+  if (!session.pendingRequest?.responseId) return session;
+  const { responseId, deadline, ...pendingRequest } = session.pendingRequest;
+  return { ...session, pendingRequest };
+};
+
 const createWorkspaceArchiveFromSnapshot = async (
   snapshot: WorkspaceSnapshot,
   options: {
@@ -437,7 +444,7 @@ const createWorkspaceArchiveFromSnapshot = async (
       : {})
   };
   const sessionEntries = snapshot.sessions.map(session => (
-    createJsonEntry(`workspace/sessions/${session.id}.json`, session)
+    createJsonEntry(`workspace/sessions/${session.id}.json`, withoutBackgroundRun(session))
   ));
   const settingsEntry = createJsonEntry('workspace/settings.json', settings);
   const instructionsEntry = createJsonEntry(
@@ -760,7 +767,7 @@ export const inspectWorkspaceArchive = async (
         projects = parseProjects(JSON.parse(await blob.text()));
       } else if (descriptor.path.startsWith('workspace/sessions/')) {
         const parsed = parseStoredSessions([JSON.parse(await blob.text())]);
-        sessionValues.push(parsed[0]);
+        sessionValues.push(withoutBackgroundRun(parsed[0]));
       } else if (descriptor.path.startsWith('blobs/')) {
         const hash = descriptor.path.slice('blobs/'.length);
         if (hash !== descriptor.sha256 || !SHA256_PATTERN.test(hash)) {

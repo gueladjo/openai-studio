@@ -18,6 +18,13 @@ rules, task routing, and verification commands.
 - Automatic project File Search, Code Interpreter data sources, explicit attach-when-needed files, file citations, indexed-usage visibility, and durable remote cleanup.
 - Configured model picker for GPT-6.3 Astra, GPT-6.2 Sol, GPT-6 Astra, GPT-6.1 Sol, GPT-6.1 Terra, GPT-6 Luna, and GPT-5.5. New chats inherit the last used configuration and default to GPT-6.3 Astra with Max reasoning when no configuration is available. When loaded, chats saved with GPT-6.2 Astra, GPT-5 Nano, or o3 switch to GPT-6.3 Astra, GPT-6 Luna, or GPT-6.2 Sol, respectively. Model availability depends on the API account.
 - Model-specific reasoning effort and text verbosity controls.
+- For GPT-6.3 Astra, choose **Chat settings → Reasoning effort → Persistent**
+  beside **Max** for the next send, edit and resend, retry, or regeneration.
+  Studio returns to the previous effort when the request starts. Switching
+  chats or models clears the selection. [Persistent reasoning](https://developers.openai.com/api/docs/guides/persistent-reasoning)
+  is in beta, can run for up to 24 hours, and may increase token costs.
+  The composer shows run status and the local deadline when OpenAI reports it.
+  If time runs out, the answer shows a deadline notice and any partial output.
 - **Chat settings → Prompt caching** toggles caching on GPT-5.6 and GPT-6 models.
   It starts on; turn it off to avoid cache-write costs for short chats. The choice
   is saved per chat and inherited by new chats. Older models use automatic
@@ -269,6 +276,17 @@ Only one browser tab writes the workspace, coordinated through the Web Locks
 API. The writer keeps ownership while attempting its final save on reload or
 close. Autosaves and visibility checkpoints reduce the risk of lost changes, but
 a browser shutdown cannot guarantee completion of an asynchronous save.
+
+Background responses can keep running and incur charges after Studio closes.
+Once Studio saves the response ID, reopening the same workspace with an API key
+that has access retrieves the result automatically. Use **Stop generating** to
+cancel a run, including after restarting. A request interrupted before its ID
+was saved appears as a retryable failure and may still be running remotely.
+
+If Studio loses contact, **Reconnect** checks the same run. You can retry
+**Stop generating** if cancellation was unconfirmed. **Stop tracking** releases
+the chat while the remote run may continue. ZIP backups keep partial messages
+and exclude the IDs used to control active runs.
 
 The Settings workspace actions are:
 

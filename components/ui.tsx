@@ -238,9 +238,7 @@ export interface LevelScaleProps<T extends string> {
   className?: string;
 }
 
-/** Ordered choices rendered as equal-width steps with a marker bar, so any
-    number of options fits without stretching the last one. Only the selected
-    step is highlighted; the scale is a choice, not a progress meter. */
+/** Ordered choices with a marker bar for the selected step. */
 export function LevelScale<T extends string>({
   options,
   value,
@@ -255,7 +253,7 @@ export function LevelScale<T extends string>({
       role="radiogroup"
       aria-label={label}
       className={cx('grid gap-1', className)}
-      style={{ gridTemplateColumns: `repeat(${options.length}, minmax(0, 1fr))` }}
+      style={{ gridTemplateColumns: `repeat(${options.length}, minmax(max-content, 1fr))` }}
     >
       {options.map((option, index) => {
         const selected = index === selectedIndex;

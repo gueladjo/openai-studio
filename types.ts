@@ -33,6 +33,7 @@ export interface ModelConfig {
   knowledgeCutoff: string;
   contextWindowTokens: number;
   supportsVerbosity: boolean;
+  supportsPersistentReasoning?: boolean;
   supportsPromptCacheDiagnostics?: boolean;
   supportsPromptCacheControl?: boolean;
   reasoningOptions: ReasoningEffort[];
@@ -277,7 +278,11 @@ export interface ResolvedProjectContext {
   sourceIdByFileId?: Readonly<Record<string, string>>;
 }
 
+export type RunStatus = 'queued' | 'running' | 'reconnecting' | 'cancelling' | 'disconnected';
+
 export interface PendingRequest {
+  responseId?: string;
+  deadline?: number;
   id: string;
   userMessageId: string;
   assistantMessageId?: string;

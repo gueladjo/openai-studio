@@ -31,6 +31,7 @@ import {
   OpenAIPromptCacheDiagnostics,
   ResolvedProjectContext,
   ResponseIncompleteReason,
+  RunStatus,
   Source,
   WebCitationSource
 } from '../types';
@@ -49,6 +50,7 @@ import {
   validateAttachments
 } from '../utils/attachmentValidation';
 import {
+  isBackgroundResponseId,
   MAX_API_IDENTIFIER_LENGTH,
   MAX_DURATION_MS,
   MAX_GENERATED_FILES_PER_MESSAGE,
@@ -108,7 +110,12 @@ interface GenerateResponseResult {
   fileSearchCallCount?: number;
 }
 
-interface GenerateResponseOptions {
+export interface GenerateResponseOptions {
+  onResponseId?: (id: string) => void;
+  onDeadline?: (deadline: number) => void;
+  onRunStatus?: (status: RunStatus) => void;
+  onTerminalFailure?: () => void;
+  cancelOnAbort?: () => boolean;
   signal?: AbortSignal;
   onReasoningSummaryDelta?: (delta: string) => void;
   onTextDelta?: (
@@ -290,7 +297,8 @@ const normalizeAssistantPhase = (value: unknown): AssistantPhase | undefined => 
 );
 
 const normalizeIncompleteReason = (value: unknown): ResponseIncompleteReason | undefined => (
-  value === 'max_output_tokens' || value === 'content_filter' ? value : undefined
+  value === 'max_output_tokens' || value === 'content_filter' || value === 'reasoning_deadline_exceeded'
+    ? value : undefined
 );
 
 const normalizeThinkingDuration = (value: number): number => {
@@ -1478,6 +1486,72 @@ export const resolveOpenAIApiKey = (providedApiKey?: string): string => (
   providedApiKey || process.env.OPENAI_API_KEY || ''
 );
 
+const cancelAbandonedResponse = (client: OpenAI, responseId: string) => {
+  void client.responses.cancel(responseId).catch(error => {
+    console.warn('Failed to cancel the stopped OpenAI response.', error);
+  });
+};
+
+const reportDeadline = (item: ResponseOutputItem, options: GenerateResponseOptions) => {
+  if (item.type !== 'reasoning_deadline' || typeof item.deadline !== 'string') return;
+  const deadline = Date.parse(item.deadline);
+  if (Number.isFinite(deadline) && deadline > 0) options.onDeadline?.(deadline);
+};
+
+// On restart there is no reliable event cursor. Poll the stored response and
+// replace the checkpoint once, so replay can never duplicate partial deltas.
+export const recoverBackgroundResponse = async (
+  responseId: string,
+  config: ChatConfig,
+  providedApiKey: string,
+  checkpoint: Message,
+  options: GenerateResponseOptions,
+  cancel = false
+): Promise<GenerateResponseResult | { status: 'stopped' }> => {
+  const apiKey = resolveOpenAIApiKey(providedApiKey);
+  if (!apiKey) throw new Error('Enter your OpenAI API key to reconnect.');
+  const client = new OpenAI({ apiKey, dangerouslyAllowBrowser: true, maxRetries: 0, timeout: 30000 });
+  const { signal } = options;
+  const cancelOnInvalidation = () => {
+    if (!cancel && options.cancelOnAbort?.() !== false) cancelAbandonedResponse(client, responseId);
+  };
+  signal?.addEventListener('abort', cancelOnInvalidation, { once: true });
+  try {
+    let pollDelay = 2000;
+    while (true) {
+      if (!cancel) await waitUntilPageActive(signal);
+      const response = cancel
+        ? await client.responses.cancel(responseId, { signal })
+        : await client.responses.retrieve(responseId, {}, { signal });
+      if (signal?.aborted) throw createAbortError();
+      const deadline = Array.isArray(response.output)
+        ? response.output.findLast(item => item.type === 'reasoning_deadline')
+        : undefined;
+      if (deadline) reportDeadline(deadline, options);
+      if (response.status === 'cancelled') return { status: 'stopped' };
+      if (response.status === 'failed') {
+        options.onTerminalFailure?.();
+        throw new Error(response.error?.message || 'The background response failed.');
+      }
+      if (response.status === 'completed' || response.status === 'incomplete') {
+        return parseGenerateResponse(response, 0, config, {
+          content: checkpoint.content,
+          thinking: checkpoint.thinking || '',
+          terminalStatus: response.status === 'completed' ? 'complete' : 'incomplete'
+        }, options.projectContext);
+      }
+      if (cancel || (response.status !== 'queued' && response.status !== 'in_progress')) {
+        throw new Error('Could not confirm the background response status.');
+      }
+      options.onRunStatus?.(response.status === 'queued' ? 'queued' : 'running');
+      await delay(pollDelay, signal);
+      pollDelay = Math.min(30000, pollDelay * 2);
+    }
+  } finally {
+    signal?.removeEventListener('abort', cancelOnInvalidation);
+  }
+};
+
 export const generateResponse = async (
   messages: Message[],
   config: ChatConfig,
@@ -1574,6 +1648,10 @@ export const generateResponse = async (
     });
   }
 
+  const persistent = config.model === modelConfig.id && modelConfig.supportsPersistentReasoning &&
+    config.reasoningEffort === 'persistent';
+  if (persistent) tools.push({ type: 'clock' });
+
   const textConfig: NonNullable<OpenAIResponsesConfig['text']> = {
     format: { type: 'text' }
   };
@@ -1626,7 +1704,12 @@ export const generateResponse = async (
     normalizedConfig.reasoningEffort
   );
 
-  if (reasoningEffort !== 'none') {
+  if (persistent) {
+    payload.reasoning = {
+      experimental: { persistent: { deadline: '24h' } },
+      summary: 'auto'
+    };
+  } else if (reasoningEffort !== 'none') {
     payload.reasoning = {
       effort: reasoningEffort,
       summary: 'auto'
@@ -1780,8 +1863,22 @@ export const generateResponse = async (
           throw createAbortError();
         }
 
-        if (!responseId) responseId = getEventResponseId(event);
-        lastSequenceNumber = getEventSequenceNumber(event) ?? lastSequenceNumber;
+        if (!responseId) {
+          responseId = getEventResponseId(event);
+          if (isBackgroundResponseId(responseId)) options.onResponseId?.(responseId);
+        }
+        if (event.type === 'response.created' || event.type === 'response.queued') {
+          options.onRunStatus?.(event.response.status === 'queued' ? 'queued' : 'running');
+        } else if (event.type === 'response.in_progress') {
+          options.onRunStatus?.('running');
+        }
+        if (event.type === 'response.output_item.added' || event.type === 'response.output_item.done') {
+          reportDeadline(event.item, options);
+        }
+        // Keepalive counters are local to the connection, not replay cursors.
+        if (String(event.type) !== 'keepalive') {
+          lastSequenceNumber = getEventSequenceNumber(event) ?? lastSequenceNumber;
+        }
         lastEventAt = Date.now();
         armIdleWatchdog();
         reconnectAttempts = 0;
@@ -1824,6 +1921,7 @@ export const generateResponse = async (
           completedResponse = event.response;
           terminalStatus = 'incomplete';
         } else if (event.type === 'response.failed' || event.type === 'error') {
+          options.onTerminalFailure?.();
           throw getStreamEventError(event);
         }
       }
@@ -1862,6 +1960,7 @@ export const generateResponse = async (
       }
       lastFailure = undefined;
 
+      options.onRunStatus?.('reconnecting');
       await delay(reconnectDelay, options.signal);
       await waitUntilPageActive(options.signal);
 
@@ -1873,11 +1972,13 @@ export const generateResponse = async (
         armIdleWatchdog();
         // The API rejects `include` here for background responses and reuses
         // the value from the creating request.
-        await consumeStream(await openai.responses.retrieve(
+        const resumed = await openai.responses.retrieve(
           responseId,
           { stream: true, starting_after: lastSequenceNumber },
           { signal: connection.controller.signal }
-        ));
+        );
+        options.onRunStatus?.('running');
+        await consumeStream(resumed);
       } catch (error) {
         if (!isRetryableConnectionLoss(error)) throw error;
         lastFailure = error;
@@ -1909,12 +2010,10 @@ export const generateResponse = async (
     );
   } catch (error: unknown) {
     if (isAbortRejection(error) || options.signal?.aborted) {
-      // Stopping only closes the local stream; the background response keeps
-      // running and billing until it is cancelled remotely.
-      if (responseId) {
-        void openai.responses.cancel(responseId).catch(cancelError => {
-          console.warn('Failed to cancel the stopped OpenAI response.', cancelError);
-        });
+      // Closing a connection can hand the run to another writer or an
+      // explicit cancellation request. Only abandoned runs need cancellation here.
+      if (responseId && options.cancelOnAbort?.() !== false) {
+        cancelAbandonedResponse(openai, responseId);
       }
       throw error instanceof Error && error.name === 'AbortError'
         ? error

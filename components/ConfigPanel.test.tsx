@@ -280,6 +280,18 @@ describe('ConfigPanel', () => {
     expect(getButton('none')).toBeUndefined();
     expect(getButton('minimal')).toBeUndefined();
     expect(getButton('max')).toBeDefined();
+    expect(Boolean(getButton('persistent'))).toBe(model === ModelId.GPT_6_3_ASTRA);
+  });
+
+  it('offers Persistent beside Max and explains its one-send cost and deadline', async () => {
+    await renderPanel();
+    const persistent = getButton('persistent')!;
+    expect(persistent.previousElementSibling?.textContent).toBe('max');
+    await act(async () => persistent.click());
+    expect(persistent.getAttribute('aria-checked')).toBe('true');
+    expect(container.textContent).toContain('Next send only');
+    expect(container.textContent).toContain('24 hours');
+    expect(container.textContent).toContain('token costs');
   });
 
   it('replaces Sol in the picker and normalizes effort when selecting GPT-6.1 Sol', async () => {
@@ -349,7 +361,7 @@ describe('ConfigPanel', () => {
     )!;
     const steps = Array.from(scale.querySelectorAll<HTMLButtonElement>('[role="radio"]'));
 
-    expect(scale.style.gridTemplateColumns).toBe('repeat(5, minmax(0, 1fr))');
+    expect(scale.style.gridTemplateColumns).toBe('repeat(5, minmax(max-content, 1fr))');
     expect(steps.map(step => step.textContent?.trim())).toEqual([
       'low', 'medium', 'high', 'xhigh', 'max'
     ]);

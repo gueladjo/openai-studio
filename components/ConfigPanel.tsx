@@ -109,7 +109,12 @@ export const ConfigPanel: React.FC<ConfigPanelProps> = ({
 
   const selectedInstruction = systemInstructions.find(si => si.id === config.systemInstructionId);
   const modelConfig = getModelConfig(config.model);
-  const selectedReasoningEffort = getNormalizedReasoningEffort(config.model, config.reasoningEffort);
+  const reasoningOptions = modelConfig.supportsPersistentReasoning
+    ? [...modelConfig.reasoningOptions, 'persistent']
+    : modelConfig.reasoningOptions;
+  const selectedReasoningEffort = modelConfig.supportsPersistentReasoning && config.reasoningEffort === 'persistent'
+    ? 'persistent'
+    : getNormalizedReasoningEffort(config.model, config.reasoningEffort);
   const webSearchOptions = config.tools.webSearchOptions;
   const webSearchLocation = webSearchOptions.userLocation;
 
@@ -272,9 +277,14 @@ export const ConfigPanel: React.FC<ConfigPanelProps> = ({
           label="Reasoning effort"
           disabled={readOnly}
           value={selectedReasoningEffort}
-          options={modelConfig.reasoningOptions.map(option => ({ value: option, label: option }))}
+          options={reasoningOptions.map(option => ({ value: option, label: option }))}
           onChange={option => onChange({ ...config, reasoningEffort: option })}
         />
+        {selectedReasoningEffort === 'persistent' && (
+          <p className="text-xs leading-5 text-ink-2">
+            Next send only. Persistent can run for up to 24 hours and may increase token costs.
+          </p>
+        )}
       </section>
 
       {modelConfig.supportsVerbosity && (

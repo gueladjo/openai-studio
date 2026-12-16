@@ -26,7 +26,7 @@
     "@zip.js/zip.js": "^2.8.34",
     "katex": "^0.16.47",
     "lucide-react": "^1.28.0",
-    "openai": "^7.3.0",
+    "openai": "^7.76.0",
     "react": "^19.2.8",
     "react-dom": "^19.2.8",
     "react-markdown": "^10.1.0",

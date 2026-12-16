@@ -46,7 +46,7 @@ const LOCAL_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/;
 const RESERVED_LOCAL_IDS = new Set(Object.getOwnPropertyNames(Object.prototype));
 
 const MESSAGE_STATUSES = new Set(['streaming', 'complete', 'incomplete', 'error', 'stopped']);
-const INCOMPLETE_REASONS = new Set(['max_output_tokens', 'content_filter']);
+const INCOMPLETE_REASONS = new Set(['max_output_tokens', 'content_filter', 'reasoning_deadline_exceeded']);
 const ASSISTANT_PHASES = new Set(['commentary', 'final_answer']);
 const ASSISTANT_OUTPUT_KINDS = new Set(['code_interpreter']);
 const PROMPT_CACHE_DIAGNOSTIC_TYPES = new Set([
@@ -502,13 +502,18 @@ const parseConfig = (value: unknown, path: string): void => {
   assertOptionalLocalId(config.systemInstructionId, `${path}.systemInstructionId`);
 };
 
+export const isBackgroundResponseId = (value: unknown): value is string => (
+  typeof value === 'string' && value.length <= MAX_API_IDENTIFIER_LENGTH &&
+  /^[a-zA-Z0-9_-]+$/.test(value)
+);
+
 const parsePendingRequest = (
   value: unknown,
   path: string,
   sessionMessages: Message[],
   pendingRequestIds: Set<string>
 ): void => {
-  const pending = assertObject(value, path, ['id', 'userMessageId', 'assistantMessageId', 'createdAt']);
+  const pending = assertObject(value, path, ['id', 'userMessageId', 'assistantMessageId', 'createdAt', 'responseId', 'deadline']);
   const pendingId = assertLocalId(pending.id, `${path}.id`);
   assertUniqueId(pendingRequestIds, pendingId, `${path}.id`);
   const userMessageId = assertLocalId(pending.userMessageId, `${path}.userMessageId`);
@@ -521,6 +526,20 @@ const parsePendingRequest = (
   }
   if ((userMessage as Message).requestId !== pendingId) {
     fail(`${path}.id`, 'must match the referenced user message requestId');
+  }
+  if (pending.deadline !== undefined) {
+    assertTimestamp(pending.deadline, `${path}.deadline`);
+    if (!pending.responseId) fail(`${path}.deadline`, 'requires a background response ID');
+  }
+  if (pending.responseId !== undefined) {
+    const last = sessionMessages.at(-1);
+    if (
+      !isBackgroundResponseId(pending.responseId) || !assistantMessageId ||
+      last?.id !== assistantMessageId || last.status !== 'streaming' ||
+      sessionMessages.at(-2)?.id !== userMessageId
+    ) {
+      fail(`${path}.responseId`, 'requires a valid response ID and the latest streaming turn');
+    }
   }
   if (assistantMessageId === undefined) return;
   const assistantMessage = sessionMessages.find(message => message.id === assistantMessageId);

@@ -88,8 +88,15 @@ to the edit button. Keyboard submission is suppressed during IME composition.
 An accepted resend scrolls to the bottom and follows the replacement response.
 Switching chats discards an unsubmitted edit without changing composer drafts.
 
-On writer startup, a persisted `pendingRequest` is converted to a failed,
-retryable turn. Reader tabs do not mutate pending requests. Chat deletion asks
+The writer saves the background response ID immediately when it arrives.
+After startup or a writer change, it retrieves pending runs by ID. It converts
+requests missing an ID to retryable failures. Reader tabs leave pending runs
+alone. A recovered run keeps the original assistant ID, model label, effort,
+and partial output until the terminal response replaces that checkpoint.
+The composer reports queued, running, reconnecting, and cancelling states.
+If contact is lost, the chat stays busy. Reconnect checks the same response,
+Stop can retry cancellation, and confirmed Stop tracking releases the chat
+without cancelling the remote run. Chat deletion asks
 for confirmation and has no undo; a late completion must never recreate a
 deleted session.
 
@@ -136,6 +143,13 @@ It uses the May 18, 2026 cutoff. GPT-6.2 Sol uses the June 1, 2026 cutoff and
 defaults to Medium reasoning. Each model's default effort is also its fallback
 for unsupported saved efforts. Chats saved with GPT-6.2 Astra use GPT-6.3 Astra
 when loaded, retaining supported reasoning efforts and other chat preferences.
+
+Only GPT-6.3 Astra offers **Persistent** after Max in Reasoning effort.
+The selection is transient and applies to the next launched send, edited
+resend, retry, or regeneration. Switching chats or models clears it. An
+assistant message records `persistent` in its effort snapshot. Saved chat
+preferences, new chat inheritance, and configuration normalization use fixed
+efforts. The picker explains the 24-hour window and possible token costs.
 
 GPT-6.1 Sol replaces GPT-6 Sol in the picker and API requests, uses the April 30,
 2026 knowledge cutoff and 1,050,000-token context window, and supports Low,
@@ -481,13 +495,15 @@ exclusive Web Lock, which is required outside Electron; explicit disposal or
 document destruction releases it. Browser termination cannot guarantee
 completion of asynchronous writes, so visibility checkpoints and ongoing
 autosaves remain necessary.
-Electron's close handshake blocks new mutations, stops and checkpoints active
-responses, and pauses admission to the project-operation owner. It waits for
+Electron's close handshake blocks new mutations and pauses admission to the
+project-operation owner. It checkpoints and detaches runs with a response ID,
+leaving them recoverable on restart or Keep working. It marks active requests
+without an ID stopped. Writer handoff also detaches local connections. It waits for
 every already-owned task to settle, including uploads, indexing, cleanup, and
 their remote-ID persistence, before entering the destructive-operation queue.
 Pending React state and save effects are committed before the final save flush
 and due backup. Only then may the renderer confirm close. Restore and undo stop
-and checkpoint active responses the same way before invalidating them, so a
+and checkpoint active responses during invalidation, so a
 cancelled or failed mutation leaves final stopped turns rather than streaming
 ones. Keep working cancels
 the close attempt and resumes project work; a cancelled attempt cannot confirm
@@ -533,7 +549,7 @@ API-key switching. Restore, merge, and undo cannot race owned project work.
 over `process.env.OPENAI_API_KEY`. The same resolver supplies project-source
 upload, indexing, reconciliation, request-context availability, deletion, and
 retry cleanup, while the Settings field continues to display and persist only
-the user-entered value. The project uses OpenAI JavaScript SDK v7, whose
+the user-entered value. The project uses OpenAI JavaScript SDK v7.76.0 or compatible, whose
 development and build tooling requires Node.js 22 or newer; Responses API
 request, response, usage, and stream-event types remain direct SDK aliases.
 
@@ -542,6 +558,14 @@ requests. Title generation and generated-file retrieval retain SDK default
 retry behavior. Optional reasoning-summary capability is retried only when the
 API explicitly rejects that option; unrelated or ambiguous failures are not
 retried.
+
+[Persistent reasoning](https://developers.openai.com/api/docs/guides/persistent-reasoning)
+uses `reasoning.experimental.persistent.deadline: "24h"` and the hosted
+`clock` tool with `reasoning.effort` omitted. Both capability and history
+fallbacks retain this choice. The latest valid `reasoning_deadline` output
+item supplies the absolute cutoff shown in local time. A terminal incomplete
+response with `reasoning_deadline_exceeded` retains available output and
+displays the deadline-expired notice. Studio never renews a deadline itself.
 
 Conversation requests intentionally use `store: true` and `background: true`.
 Background execution keeps the response running server-side after the client
@@ -682,10 +706,18 @@ The streamed lifecycle is:
 `commentary`-phase Progress update does not stop this timer; `final_answer` and
 legacy unphased output do. This is not total request time or chain-of-thought
 duration. Stopping aborts the request signal and retains partial content.
-Because the response runs in the background, the service also sends a
-best-effort `responses.cancel` for the known response ID so the abandoned
-response stops generating; a stop before the first stream event has no ID to
-cancel, and cancel failures are only logged.
+After restart the writer polls `responses.retrieve` for the same ID while
+visible and online, backing off from two to thirty seconds. It never repeats
+creation or replays deltas. The terminal parser is shared with streaming.
+Recovered timing uses zero when time to first token is unavailable.
+Explicit Stop with a known ID detaches the stream or poll and calls
+`responses.cancel`. A confirmed cancellation retains partial text as stopped.
+If completion wins the race, the terminal answer is kept. An unconfirmed
+cancellation or retrieval failure keeps the pending marker for another
+attempt. A terminal API failure ends tracking and makes the turn retryable.
+Before the first response ID arrives, Stop can only abort locally. Deleting
+a chat or replacing the workspace aborts active operations and requests
+best-effort cancellation.
 
 Citation post-processing is pure. It recognizes supported markers and
 annotations, assigns stable source numbers, and deduplicates sources. It parses
@@ -715,7 +747,16 @@ fields are blank or the user clears the location, the request omits
 The persisted workspace owns `Session[]`, `AppSettings`,
 `SystemInstruction[]`, `Project[]`, and `ProjectRemoteState`. Sessions own
 messages, chat configuration, timestamps, and optional `pendingRequest`
-records. Persisted assistant messages carry the
+records. The local pending marker can include a bounded, path-safe
+`responseId` only for the latest user and streaming assistant pair with
+matching request references. Its optional `deadline` is a UTC timestamp in
+milliseconds and requires that ID. Local v5 accepts older markers. Archive v3
+creation and inspection strip both fields so restoring or merging a ZIP never
+claims a live run. The additional `reasoning_deadline_exceeded` incomplete
+reason round-trips through both formats. Versions stay unchanged. Older
+clients may reject records containing the new fields or reason.
+
+Persisted assistant messages carry the
 static model name used for historical labels and may carry an ordered
 `outputMessages` list containing content plus an optional `commentary` or
 `final_answer` phase and an optional `kind` whose only value is
@@ -736,8 +777,7 @@ are required when the optional breakdown is present; zero values are valid.
 The breakdown round-trips through local v5 and archive v3 without a format
 version change. Older records may omit it and `cache_write_tokens`; older app
 versions may reject records containing the new breakdown. Responses API type
-aliases continue to use the installed SDK exports; runtime handling accepts
-this documented additive field even while the SDK lacks its declaration.
+aliases continue to use the installed SDK exports.
 Refusal text is part of `content`; the retired
 `refusal` message field and `generatedFiles[].source` are no longer written
 but remain accepted on older records.
@@ -900,7 +940,7 @@ Merge preserves every current setting, the active chat selection, current
 chats, and current custom instructions. Identical archived chats are skipped. A
 different chat with the same session ID is retained as a separate copy after
 remapping local session, message, request, and pending-request IDs.
-External OpenAI response IDs and generated-file IDs are retained.
+Completed and incomplete answers retain OpenAI response IDs and generated-file IDs.
 
 Referenced instructions are reused when their content is identical and are
 remapped when IDs conflict. Unreferenced archived instructions are not imported.
@@ -1127,7 +1167,7 @@ must change whenever these behaviors change.
 | Save fails | Keep the newest queued version, retry on the bounded schedule, and expose persistent failure state. |
 | Writer revision becomes stale | Reject the write and reload/coordinate instead of overwriting. |
 | Response is stopped or stream fails | Resume a dropped or silent background stream from its last event while the request is still owned; otherwise retain useful partial output, cancel the background response on stop, clear request ownership at the correct boundary, and ignore late events. |
-| Persisted request is interrupted by restart | Mark it failed and retryable in the writer tab while preserving its historical model name. |
+| Persisted request is interrupted by restart | The writer retrieves the run by its saved ID and enables Stop. Missing IDs become retryable failures. |
 | Optional API capability is rejected | Retry only the explicitly supported safe fallback; do not retry ambiguous failures. |
 | Expected project source context is unavailable | Block the request unless the user explicitly overrides one request; keep project instructions. |
 | Source upload/index is interrupted or fails | Persist a retryable or terminal source state, reconcile on project open, and never report uncommitted local bytes as ready. |
@@ -1175,10 +1215,9 @@ browser/PWA, native Electron, or real file-picker behavior.
   development/Electron environment keys can be compiled into renderer code.
 - Portable archives are unencrypted and can expose conversation and file data.
 - The installed PWA shell does not make model requests work offline.
-- A dropped response stream resumes only within the running page; a reload or
-  a discarded PWA process still marks the request failed. The persisted pending
-  request stores no response ID, so that orphaned background response can be
-  neither cancelled nor resumed and runs to completion on OpenAI's side.
+- A crash before the first response ID is saved can leave a running response
+  unreachable. Recovery also depends on the stored response remaining
+  accessible with the configured API key.
 - Browser workspaces are origin-scoped, and automatic folder backup depends on
   File System Access support and renewed permission.
 - Remote generated files can expire before local caching succeeds.

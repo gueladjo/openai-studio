@@ -511,6 +511,14 @@ describe('ChatArea incomplete-response status', () => {
         timestamp: 1
       },
       {
+        id: 'assistant-deadline',
+        role: 'assistant',
+        content: 'Progress before the deadline.',
+        status: 'incomplete',
+        incompleteReason: 'reasoning_deadline_exceeded',
+        timestamp: 2
+      },
+      {
         id: 'assistant-content-filter',
         role: 'assistant',
         content: 'Allowed partial output.',
@@ -538,6 +546,8 @@ describe('ChatArea incomplete-response status', () => {
 
     expect(html).toContain('Partial output before the limit.');
     expect(html).toContain('Response incomplete: the output token limit was reached.');
+    expect(html).toContain('Progress before the deadline.');
+    expect(html).toContain('Persistent reached its 24-hour deadline');
     expect(html).toContain('Allowed partial output.');
     expect(html).toContain('Response incomplete: some output was filtered.');
   });

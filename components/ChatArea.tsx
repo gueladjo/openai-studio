@@ -15,6 +15,7 @@ import {
   Project,
   ProjectSource,
   Session,
+  RunStatus,
   Source
 } from '../types';
 import {
@@ -92,6 +93,10 @@ interface ChatAreaProps {
     content: string
   ) => Promise<boolean>;
   onStopGenerating: () => void;
+  runStatus?: RunStatus;
+  nextReasoningEffort?: string;
+  onReconnect?: () => void;
+  onDismissRun?: () => void;
   onRetryFailedMessage: (assistantMessageId: string) => void;
   onRemoveFailedAttachment: (userMessageId: string, attachmentIndex: number) => void;
   onReplaceFailedAttachments: (
@@ -265,6 +270,9 @@ const formatMessageTimestamp = (timestamp: number): string => {
 const getIncompleteResponseMessage = (
   reason: Message['incompleteReason']
 ): string => {
+  if (reason === 'reasoning_deadline_exceeded') {
+    return 'Persistent reached its 24-hour deadline. The response is incomplete.';
+  }
   if (reason === 'max_output_tokens') {
     return 'Response incomplete: the output token limit was reached.';
   }
@@ -1529,6 +1537,10 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   onSendMessage,
   onEditUserMessage,
   onStopGenerating,
+  runStatus,
+  nextReasoningEffort,
+  onReconnect,
+  onDismissRun,
   onRetryFailedMessage,
   onRemoveFailedAttachment,
   onReplaceFailedAttachments,
@@ -1853,7 +1865,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   const modelSummary = (
     <ModelSummary
       modelName={modelConfig.name}
-      reasoningEffort={session.config.reasoningEffort}
+      reasoningEffort={nextReasoningEffort ?? session.config.reasoningEffort}
       enabledTools={enabledTools}
     />
   );
@@ -1954,6 +1966,29 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
 
       <div className="w-full min-w-0 shrink-0 bg-surface px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-1 sm:px-6">
         <div className="mx-auto w-full min-w-0 max-w-3xl space-y-2">
+          {isLoading && runStatus === 'disconnected' && (
+            <Callout role="alert" tone="warn" icon={AlertCircle}>
+              Studio couldn’t confirm whether this run has stopped. Check your connection and API key.
+              <div className="mt-2 flex flex-wrap gap-2">
+                <Button size="sm" disabled={readOnly} onClick={onReconnect}>Reconnect</Button>
+                <Button size="sm" disabled={readOnly} onClick={onDismissRun}>Stop tracking</Button>
+              </div>
+            </Callout>
+          )}
+          {isLoading && runStatus && runStatus !== 'disconnected' && (
+            <div role="status" className="px-1 text-xs text-ink-2">
+              {session.messages.at(-1)?.reasoningEffort === 'persistent' && 'Persistent · '}
+              {runStatus === 'queued' && 'Queued'}
+              {runStatus === 'running' && 'Running in background'}
+              {runStatus === 'reconnecting' && 'Reconnecting…'}
+              {runStatus === 'cancelling' && 'Cancelling…'}
+              {session.pendingRequest?.deadline && (
+                <span> · Deadline {new Date(session.pendingRequest.deadline).toLocaleString(undefined, {
+                  dateStyle: 'medium', timeStyle: 'short'
+                })}</span>
+              )}
+            </div>
+          )}
           {attachmentError && (
             <Callout role="alert" tone="danger" icon={AlertCircle}>{attachmentError}</Callout>
           )}
@@ -2049,7 +2084,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                 <button
                   type="button"
                   onClick={onStopGenerating}
-                  disabled={readOnly}
+                  disabled={readOnly || runStatus === 'cancelling'}
                   className="ml-1 inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-ink text-surface transition-colors hover:bg-ink-2 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-50"
                   title="Stop generating"
                   aria-label="Stop generating"

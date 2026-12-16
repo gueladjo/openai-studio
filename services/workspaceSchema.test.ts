@@ -225,6 +225,26 @@ describe('workspace runtime schema', () => {
     );
   });
 
+  it('restricts live response metadata to a valid pending turn and accepts deadline expiry', () => {
+    const session = createSession();
+    const assistant = session.messages[1];
+    session.pendingRequest = {
+      id: 'request-1', userMessageId: 'message-user', assistantMessageId: 'message-assistant',
+      responseId: 'resp_abc', createdAt: 1, deadline: 86400001
+    };
+    expect(() => parseStoredSessions([session])).toThrow('responseId');
+    assistant.status = 'streaming';
+    expect(parseStoredSessions([session])).toEqual([session]);
+    session.pendingRequest.responseId = '../bad';
+    expect(() => parseStoredSessions([session])).toThrow('responseId');
+    delete session.pendingRequest.responseId;
+    expect(() => parseStoredSessions([session])).toThrow('deadline');
+    delete session.pendingRequest;
+    assistant.status = 'incomplete';
+    assistant.incompleteReason = 'reasoning_deadline_exceeded';
+    expect(parseStoredSessions([session])).toEqual([session]);
+  });
+
   it('enforces bounded text values', () => {
     const oversizedTitle = createBackup();
     oversizedTitle.sessions[0].title = 'x'.repeat(4097);

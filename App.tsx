@@ -9,6 +9,7 @@ import { TitleBar } from './components/TitleBar';
 import {
   Session,
   ChatConfig,
+  RunStatus,
   FileAttachment,
   GeneratedFile,
   Message,
@@ -24,6 +25,8 @@ import {
 import {
   fetchGeneratedFileContent,
   generateResponse,
+  recoverBackgroundResponse,
+  type GenerateResponseOptions,
   generateChatTitle,
   resolveOpenAIApiKey
 } from './services/openaiService';
@@ -212,6 +215,9 @@ const storeMessageAttachments = async (
 };
 
 interface ActiveChatRequest {
+  detached?: boolean;
+  cancelling?: boolean;
+  apiKey: string;
   controller: AbortController;
   operationId: string;
   assistantMessageId: string;
@@ -308,6 +314,17 @@ function App() {
   // superseded send (for example one stopped while its attachments were still
   // staging) cannot clear the flag of the send that replaced it.
   const processingSessionIdsRef = useRef<Map<string, string>>(new Map());
+  const [persistentSessionId, setPersistentSessionId] = useState<string | null>(null);
+  const [runStatuses, setRunStatuses] = useState(new Map<string, RunStatus>());
+  const setRunStatus = (sessionId: string, status?: RunStatus) => {
+    setRunStatuses(previous => {
+      if (previous.get(sessionId) === status) return previous;
+      const next = new Map(previous);
+      if (status) next.set(sessionId, status);
+      else next.delete(sessionId);
+      return next;
+    });
+  };
   const activeRequestsRef = useRef<Map<string, ActiveChatRequest>>(new Map());
 
   const [isDarkMode, setIsDarkMode] = useState(true);
@@ -388,6 +405,7 @@ function App() {
   }, []);
 
   const updateCurrentSessionId = useCallback((sessionId: string | null): void => {
+    if (currentSessionIdRef.current !== sessionId) setPersistentSessionId(null);
     currentSessionIdRef.current = sessionId;
     setCurrentSessionId(sessionId);
   }, []);
@@ -789,6 +807,10 @@ function App() {
     return activeRequest;
   };
 
+  const detachBackgroundRuns = () => {
+    activeRequestsRef.current.forEach(request => { request.detached = true; });
+  };
+
   const invalidateWorkspaceOperations = (): void => {
     operationRegistryRef.current.invalidateWorkspace();
     projectOperationOwnerRef.current!.invalidateWorkspace();
@@ -800,12 +822,12 @@ function App() {
     setProcessingSessionIds(new Set());
   };
 
-  const markPendingRequestsFailed = (loadedSessions: Session[]): Session[] => {
+  const markUnrecoverableRequestsFailed = (loadedSessions: Session[]): Session[] => {
     const now = Date.now();
     let hasChanges = false;
 
     const updatedSessions = loadedSessions.map(session => {
-      if (!session.pendingRequest) return session;
+      if (!session.pendingRequest || session.pendingRequest.responseId) return session;
 
       hasChanges = true;
       const interruptedContent = 'Error: Previous request was interrupted and has been marked as failed. Please retry if needed.';
@@ -907,7 +929,7 @@ function App() {
 
     const normalizedSessions = normalizeSessionConfigs(loadedSessions);
     const cleanedSessions = role === 'writer'
-      ? markPendingRequestsFailed(normalizedSessions)
+      ? markUnrecoverableRequestsFailed(normalizedSessions)
       : normalizedSessions;
     const nextInstructions = loadedInstructions;
     const nextCurrentSessionId = (
@@ -932,6 +954,8 @@ function App() {
     const settingsNeedPersistence = role === 'writer' && hasDanglingActiveSessionId;
 
     if (!isStillCurrent()) throw createOperationAbortError();
+    setRunStatuses(new Map());
+    setPersistentSessionId(null);
     setDraftWorkspaceEpoch(epoch => epoch + 1);
     revokeAttachmentPreviewUrls(sessionsRef.current);
     systemInstructionsRef.current = nextInstructions;
@@ -986,6 +1010,7 @@ function App() {
           workspaceCanWriteRef.current = false;
           setIsWorkspaceReadOnly(true);
           if (role === 'reader') {
+            detachBackgroundRuns();
             invalidateWorkspaceOperations();
           }
           if (!isWorkspaceLoadedRef.current) return;
@@ -1183,6 +1208,9 @@ function App() {
   // --- App Logic ---
 
   const currentSession = sessions.find(s => s.id === currentSessionId) || null;
+  const displayedConfig = currentSession && persistentSessionId === currentSession.id
+    ? { ...currentSession.config, reasoningEffort: 'persistent' }
+    : currentSession?.config;
   const selectedProject = projects.find(project => project.id === selectedProjectId) || null;
   const currentSessionProject = currentSession?.projectId
     ? projects.find(project => project.id === currentSession.projectId) || null
@@ -1892,6 +1920,7 @@ function App() {
     const deletedSession = sessionsRef.current.find(session => session.id === id);
     if (!deletedSession || !confirmChatDeletion()) return;
 
+    setRunStatus(id);
     invalidateSessionOperations(id);
     const operation = operationRegistryRef.current.begin({
       id: crypto.randomUUID(),
@@ -1928,9 +1957,16 @@ function App() {
   const updateConfig = (newConfig: ChatConfig) => {
     if (!canMutateWorkspace() || !currentSessionIdRef.current) return;
     const targetSessionId = currentSessionIdRef.current;
-    updateSessionsState(prev => prev.map(s =>
-      s.id === targetSessionId ? { ...s, config: newConfig } : s
-    ));
+    const persistent = newConfig.reasoningEffort === 'persistent' &&
+      getModelConfig(newConfig.model).supportsPersistentReasoning;
+    setPersistentSessionId(persistent ? targetSessionId : null);
+    updateSessionsState(prev => prev.map(session => {
+      if (session.id !== targetSessionId) return session;
+      const config = persistent
+        ? { ...newConfig, reasoningEffort: session.config.reasoningEffort }
+        : newConfig;
+      return { ...session, config };
+    }));
   };
 
   const handleCreateSystemInstruction = () => {
@@ -1943,8 +1979,8 @@ function App() {
       content: ''
     };
     setSystemInstructions(prev => [...prev, newInstruction]);
-    if (currentSessionId) {
-      updateConfig({ ...currentSession!.config, systemInstructionId: newId });
+    if (displayedConfig) {
+      updateConfig({ ...displayedConfig, systemInstructionId: newId });
     }
   };
 
@@ -2019,7 +2055,8 @@ function App() {
     requestId,
     assistantMessageId,
     modelSnapshot,
-    projectContext
+    projectContext,
+    recovery
   }: {
     operation: OperationRecord;
     targetSessionId: string;
@@ -2028,6 +2065,7 @@ function App() {
     requestId: string;
     assistantMessageId: string;
     modelSnapshot: AssistantModelSnapshot;
+    recovery?: { responseId: string; checkpoint: Message; cancel: boolean; apiKey: string };
     projectContext?: ResolvedProjectContext;
   }) => {
     const controller = operation.controller;
@@ -2041,14 +2079,19 @@ function App() {
       return;
     }
 
+    const requestApiKey = recovery?.apiKey ?? apiKey;
     const streamState = new ResponseStreamState();
     const activeRequest: ActiveChatRequest = {
+      apiKey: requestApiKey,
+      cancelling: recovery?.cancel,
       controller,
       operationId: operation.id,
       assistantMessageId,
       streamState
     };
     activeRequestsRef.current.set(targetSessionId, activeRequest);
+    setRunStatus(targetSessionId, recovery ? (recovery.cancel ? 'cancelling' : 'reconnecting') : undefined);
+    let terminalFailure = false;
     const matchesActiveRequest = (
       request: ActiveChatRequest | undefined
     ): request is ActiveChatRequest => (
@@ -2115,62 +2158,57 @@ function App() {
       ));
       const systemInstructionContent = selectedInstruction ? selectedInstruction.content : undefined;
 
-      const {
-        content: responseText,
-        outputMessages,
-        thinking,
-        status: responseStatus,
-        incompleteReason,
-        sources,
-        generatedFiles,
-        thinkingDuration,
-        responseId,
-        usage,
-        promptCacheDiagnostics,
-        fileSearchCallCount
-      } = await generateResponse(
-        messagesForApi,
-        session.config,
-        apiKey,
-        systemInstructionContent,
-        {
-          signal: controller.signal,
-          onReasoningSummaryDelta: (delta) => {
-            const activeRequest = activeRequestsRef.current.get(targetSessionId);
-
-            if (
-              !matchesActiveRequest(activeRequest) ||
-              !isOperationCurrent(operation)
-            ) {
-              return;
-            }
-
-            streamState.appendThinking(delta);
-            scheduleDeltaFlush();
-          },
-          onTextDelta: (delta, outputIndex, phase) => {
-            const activeRequest = activeRequestsRef.current.get(targetSessionId);
-
-            if (
-              !matchesActiveRequest(activeRequest) ||
-              !isOperationCurrent(operation)
-            ) {
-              return;
-            }
-
-            streamState.appendText(delta, outputIndex, phase);
-            scheduleDeltaFlush();
-          },
-          resolveAttachmentContent: async attachment => {
-            const handle = dirHandleRef.current;
-            if (!handle) throw new Error('Workspace storage is unavailable.');
-            const content = await getAttachmentDataUrl(handle, attachment);
-            if (!isOperationCurrent(operation)) throw createOperationAbortError();
-            return content;
-          },
-          projectContext
-        }
-      );
+      const options: GenerateResponseOptions = {
+        signal: controller.signal,
+        cancelOnAbort: () => !activeRequest.detached,
+        onTerminalFailure: () => { terminalFailure = true; },
+        onRunStatus: status => {
+          if (isOperationCurrent(operation)) setRunStatus(targetSessionId, status);
+        },
+        onDeadline: deadline => {
+          if (!isOperationCurrent(operation)) return;
+          const pending = sessionsRef.current.find(item => item.id === targetSessionId)?.pendingRequest;
+          if (!pending?.responseId || pending.deadline === deadline) return;
+          forceImmediateSessionSaveRef.current = true;
+          updateSessionsState(prev => prev.map(item => item.id === targetSessionId
+            ? { ...item, pendingRequest: { ...pending, deadline } }
+            : item));
+        },
+        onResponseId: responseId => {
+          if (!isOperationCurrent(operation)) return;
+          const next = updateSessionsState(prev => prev.map(item => (
+            item.id === targetSessionId && item.pendingRequest?.id === requestId
+              ? { ...item, pendingRequest: { ...item.pendingRequest, responseId } }
+              : item
+          )));
+          syncedSessionsRef.current = next;
+          scheduleSave('sessions', true);
+          void flushPendingSaves(['sessions']).catch(() => undefined);
+        },
+        onReasoningSummaryDelta: delta => {
+          if (!isOperationCurrent(operation)) return;
+          streamState.appendThinking(delta);
+          scheduleDeltaFlush();
+        },
+        onTextDelta: (delta, outputIndex, phase) => {
+          if (!isOperationCurrent(operation)) return;
+          streamState.appendText(delta, outputIndex, phase);
+          scheduleDeltaFlush();
+        },
+        resolveAttachmentContent: async attachment => {
+          const handle = dirHandleRef.current;
+          if (!handle) throw new Error('Workspace storage is unavailable.');
+          const content = await getAttachmentDataUrl(handle, attachment);
+          if (!isOperationCurrent(operation)) throw createOperationAbortError();
+          return content;
+        },
+        projectContext
+      };
+      const result = recovery
+        ? await recoverBackgroundResponse(
+            recovery.responseId, session.config, requestApiKey, recovery.checkpoint, options, recovery.cancel
+          )
+        : await generateResponse(messagesForApi, session.config, requestApiKey, systemInstructionContent, options);
 
       const completedRequest = activeRequestsRef.current.get(targetSessionId);
       if (
@@ -2183,26 +2221,21 @@ function App() {
         return;
       }
 
-      // The terminal event carries the authoritative full output; drop any unflushed tail.
       cancelScheduledDeltaFlush();
-      streamState.discardPending();
+      if (result.status === 'stopped') {
+        markAssistantStopped(targetSessionId, assistantMessageId, streamState.checkpoint().snapshot);
+        return;
+      }
 
+      // The terminal response carries the authoritative full output.
+      streamState.discardPending();
+      const { responseId, ...answer } = result;
       const newBotMessage: Message = {
+        ...answer,
         id: assistantMessageId,
         requestId,
         role: 'assistant',
-        content: responseText,
-        outputMessages,
-        status: responseStatus,
         openaiResponseId: responseId,
-        thinking,
-        incompleteReason,
-        thinkingDuration,
-        usage,
-        promptCacheDiagnostics,
-        fileSearchCallCount,
-        sources,
-        generatedFiles,
         timestamp: Date.now(),
         ...modelSnapshot
       };
@@ -2213,12 +2246,12 @@ function App() {
         () => newBotMessage,
         true
       );
-      if (generatedFiles?.length) {
+      if (answer.generatedFiles?.length) {
         cacheGeneratedFilesInBackground(
           targetSessionId,
           assistantMessageId,
-          generatedFiles,
-          apiKey
+          answer.generatedFiles,
+          requestApiKey
         );
       }
     } catch (error) {
@@ -2236,12 +2269,16 @@ function App() {
       // Flush tokens received before the stop or failure so partial output survives.
       flushPendingDeltas();
 
-      if (isAbortError(error)) {
+      const pending = sessionsRef.current.find(item => item.id === targetSessionId)?.pendingRequest;
+      if (!recovery && !terminalFailure && isAbortError(error)) {
         markAssistantStopped(
           targetSessionId,
           assistantMessageId,
           streamState.checkpoint().snapshot
         );
+      } else if (pending?.responseId && !terminalFailure) {
+        // A failed retrieval or cancellation leaves the remote outcome unknown.
+        setRunStatus(targetSessionId, 'disconnected');
       } else {
         const errorMessage = error instanceof Error ? error.message : 'Unknown error occurred';
 
@@ -2263,8 +2300,12 @@ function App() {
     } finally {
       if (matchesActiveRequest(activeRequestsRef.current.get(targetSessionId))) {
         activeRequestsRef.current.delete(targetSessionId);
+        // A disconnected run owns the turn until it is reconciled or dismissed.
+        if (!sessionsRef.current.find(item => item.id === targetSessionId)?.pendingRequest?.responseId) {
+          setRunStatus(targetSessionId);
+          removeProcessingSession(targetSessionId, operation.id);
+        }
       }
-      removeProcessingSession(targetSessionId, operation.id);
       operationRegistryRef.current.complete(operation);
       if (
         !operationRegistryRef.current.getOperations()
@@ -2275,6 +2316,65 @@ function App() {
           .catch(() => undefined);
       }
     }
+  };
+
+  const reconnectRun = (sessionId: string, cancel = false) => {
+    if (!canMutateWorkspace()) return;
+    const session = sessionsRef.current.find(item => item.id === sessionId);
+    const pending = session?.pendingRequest;
+    const checkpoint = session?.messages.at(-1);
+    if (!session || !pending?.responseId || !checkpoint?.id ||
+        checkpoint.id !== pending.assistantMessageId) return;
+    const active = activeRequestsRef.current.get(sessionId);
+    if (active && (!cancel || active.cancelling)) return;
+    if (active) {
+      active.detached = true;
+      checkpointActiveRequests(new Map([[sessionId, active]]), 'streaming');
+      abortActiveRequest(sessionId);
+    }
+    const requestApiKey = active?.apiKey ?? settingsRef.current.apiKey;
+    const project = projectsRef.current.find(item => item.id === session.projectId);
+    const operation = operationRegistryRef.current.begin({
+      id: crypto.randomUUID(), kind: 'response', sessionId
+    });
+    addProcessingSession(sessionId, operation.id);
+    void startAssistantResponse({
+      operation,
+      targetSessionId: sessionId,
+      session,
+      messagesForApi: [],
+      requestId: pending.id,
+      assistantMessageId: checkpoint.id,
+      modelSnapshot: {
+        model: checkpoint.model ?? session.config.model,
+        modelName: checkpoint.modelName ?? getModelConfig(session.config.model).name,
+        reasoningEffort: checkpoint.reasoningEffort ?? session.config.reasoningEffort
+      },
+      projectContext: project
+        ? resolveProjectContext(project, projectRemoteStateRef.current, resolveOpenAIApiKey(requestApiKey))
+        : undefined,
+      recovery: { responseId: pending.responseId, checkpoint, cancel, apiKey: requestApiKey }
+    });
+  };
+
+  useEffect(() => {
+    if (!isWorkspaceLoaded || isWorkspaceReadOnly || isClosing || isWorkspaceMutating) return;
+    for (const session of sessionsRef.current) {
+      if (session.pendingRequest?.responseId) reconnectRun(session.id);
+    }
+  }, [isWorkspaceLoaded, isWorkspaceReadOnly, draftWorkspaceEpoch, isClosing, isWorkspaceMutating]);
+
+  const dismissRun = () => {
+    if (!canMutateWorkspace()) return;
+    const session = sessionsRef.current.find(item => item.id === currentSessionIdRef.current);
+    const pending = session?.pendingRequest;
+    if (!session || !pending?.assistantMessageId || activeRequestsRef.current.has(session.id)) return;
+    if (!window.confirm('Stop tracking this response? It may keep running and incur charges at OpenAI.')) return;
+    updateAssistantMessage(session.id, pending.assistantMessageId, message => ({
+      ...message, status: 'error', content: message.content || 'Lost contact with the background response.'
+    }), true);
+    removeProcessingSession(session.id);
+    setRunStatus(session.id);
   };
 
   const runChatTitleGeneration = async (
@@ -2383,7 +2483,15 @@ function App() {
     projectContext?: ResolvedProjectContext;
     draftTitle?: string;
   }): Promise<void> => {
-    const modelSnapshot = getAssistantModelSnapshot(session);
+    // The override lives only in the request snapshot. Saved defaults and
+    // inherited preferences always carry the user's previous fixed effort.
+    const persistent = persistentSessionId === session.id &&
+      getModelConfig(session.config.model).supportsPersistentReasoning;
+    const requestSession = persistent
+      ? { ...session, config: { ...session.config, reasoningEffort: 'persistent' } }
+      : session;
+    if (persistent) setPersistentSessionId(id => id === session.id ? null : id);
+    const modelSnapshot = getAssistantModelSnapshot(requestSession);
     const assistantPlaceholder: Message = {
       id: assistantMessageId,
       requestId,
@@ -2411,7 +2519,7 @@ function App() {
     return startAssistantResponse({
       operation,
       targetSessionId: session.id,
-      session,
+      session: requestSession,
       messagesForApi,
       requestId,
       assistantMessageId,
@@ -2429,7 +2537,7 @@ function App() {
 
     if (processingSessionIdsRef.current.has(targetSessionId)) return false;
     const initialSession = sessionsRef.current.find(s => s.id === targetSessionId);
-    if (!initialSession) return false;
+    if (!initialSession || initialSession.pendingRequest) return false;
     const projectContext = getProjectContextForRequest(initialSession);
     if (projectContext === null) return false;
     const handle = dirHandleRef.current;
@@ -2705,6 +2813,10 @@ function App() {
     if (!workspaceCanWriteRef.current || !currentSessionIdRef.current) return;
 
     const targetSessionId = currentSessionIdRef.current;
+    if (sessionsRef.current.find(item => item.id === targetSessionId)?.pendingRequest?.responseId) {
+      reconnectRun(targetSessionId, true);
+      return;
+    }
     const activeRequest = activeRequestsRef.current.get(targetSessionId);
     const responseOperations = operationRegistryRef.current.getSessionOperations(
       targetSessionId
@@ -2763,6 +2875,16 @@ function App() {
       setCloseSaveError(null);
 
       const activeRequests = new Map(activeRequestsRef.current);
+      const resumable = new Map<string, ActiveChatRequest>();
+      for (const session of sessionsRef.current) {
+        const request = activeRequests.get(session.id);
+        if (request && session.pendingRequest?.responseId) {
+          request.detached = true;
+          resumable.set(session.id, request);
+          activeRequests.delete(session.id);
+        }
+      }
+      checkpointActiveRequests(resumable, 'streaming');
       operationRegistryRef.current.invalidateWorkspace();
       activeRequests.forEach(request => request.controller.abort());
       activeRequestsRef.current.clear();
@@ -2799,6 +2921,7 @@ function App() {
   };
 
   useEffect(() => () => {
+    detachBackgroundRuns();
     operationRegistryRef.current.invalidateWorkspace();
     saveQueueRef.current?.dispose();
     backupSchedulerRef.current?.dispose();
@@ -3179,7 +3302,9 @@ function App() {
   };
 
   // Determine if the CURRENT session is loading
-  const isCurrentSessionProcessing = currentSessionId ? processingSessionIds.has(currentSessionId) : false;
+  const isCurrentSessionProcessing = Boolean(currentSessionId && (
+    processingSessionIds.has(currentSessionId) || currentSession?.pendingRequest?.responseId
+  ));
   const isWorkspaceInteractionReadOnly = isWorkspaceReadOnly || isWorkspaceMutating || isClosing;
 
   if (isInitializing) {
@@ -3385,10 +3510,14 @@ function App() {
             <ChatArea
               key={draftWorkspaceEpoch}
               session={currentSession}
+              nextReasoningEffort={displayedConfig?.reasoningEffort}
               availableSessionIds={sessions.map(session => session.id)}
               onSendMessage={handleSendMessage}
               onEditUserMessage={restartLatestTurn}
               onStopGenerating={handleStopGenerating}
+              runStatus={currentSessionId ? runStatuses.get(currentSessionId) : undefined}
+              onReconnect={() => currentSessionId && reconnectRun(currentSessionId)}
+              onDismissRun={dismissRun}
               onRetryFailedMessage={handleRetryFailedMessage}
               onRemoveFailedAttachment={handleRemoveFailedAttachment}
               onReplaceFailedAttachments={handleReplaceFailedAttachments}
@@ -3412,7 +3541,7 @@ function App() {
               onNewProject={createNewProject}
             />
 
-            {currentSession && (
+            {currentSession && displayedConfig && (
               <>
                 {isConfigOpen && (
                   <div
@@ -3429,7 +3558,7 @@ function App() {
                 >
                   <ConfigPanel
                     onClose={() => setIsConfigOpen(false)}
-                    config={currentSession.config}
+                    config={displayedConfig}
                     onChange={updateConfig}
                     systemInstructions={systemInstructions}
                     onCreateSystemInstruction={handleCreateSystemInstruction}

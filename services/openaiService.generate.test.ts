@@ -65,6 +65,7 @@ import {
   fetchGeneratedFileContent,
   generateChatTitle,
   generateResponse,
+  recoverBackgroundResponse,
   resolveOpenAIApiKey
 } from './openaiService';
 
@@ -952,6 +953,51 @@ describe('generateResponse reasoning summaries', () => {
     ]);
     expect(result.thinking).toBe('Final reasoning summary.');
     expect(result.content).toBe('The answer is 42.');
+  });
+
+  it('sends Persistent with the hosted clock and handles deadline expiry across summary fallback', async () => {
+    const onDeadline = vi.fn();
+    const onResponseId = vi.fn();
+    const deadline = '2026-12-18T07:00:00Z';
+    createResponseMock.mockRejectedValueOnce(Object.assign(
+      new Error('Your organization must be verified to use this feature.'), { status: 403 }
+    )).mockResolvedValueOnce(createStream([
+      { type: 'response.created', sequence_number: 0, response: createCompletedResponse([]) },
+      {
+        type: 'response.output_item.added', sequence_number: 1, output_index: 0,
+        item: { type: 'reasoning_deadline', id: 'rd_1', reason: 'activated', deadline }
+      },
+      {
+        type: 'response.incomplete', sequence_number: 2, response: {
+          ...createCompletedResponse([messageOutput]), status: 'incomplete',
+          incomplete_details: { reason: 'reasoning_deadline_exceeded' }
+        }
+      }
+    ]));
+    const result = await generateResponse([userMessage], {
+      ...DEFAULT_CONFIG, reasoningEffort: 'persistent'
+    }, 'key', undefined, { onDeadline, onResponseId });
+    for (const [payload] of createResponseMock.mock.calls) {
+      expect(payload.reasoning.effort).toBeUndefined();
+      expect(payload.reasoning.experimental).toEqual({ persistent: { deadline: '24h' } });
+      expect(payload.tools).toContainEqual({ type: 'clock' });
+      expect(payload.tools).toContainEqual(expect.objectContaining({ type: 'web_search' }));
+    }
+    expect(onDeadline).toHaveBeenCalledWith(Date.parse(deadline));
+    expect(onResponseId).toHaveBeenCalledExactlyOnceWith('resp-1');
+    expect(result).toMatchObject({
+      status: 'incomplete', incompleteReason: 'reasoning_deadline_exceeded', content: 'The answer is 42.'
+    });
+  });
+
+  it('ignores Persistent for other models even when they share fixed effort options', async () => {
+    mockCompletedStream();
+    await generateResponse([userMessage], {
+      ...DEFAULT_CONFIG, model: ModelId.GPT_6_2_SOL, reasoningEffort: 'persistent'
+    }, 'key');
+    const payload = createResponseMock.mock.calls[0][0];
+    expect(payload.reasoning).toEqual({ effort: 'medium', summary: 'auto' });
+    expect(payload.tools).not.toContainEqual({ type: 'clock' });
   });
 
   it.each([true, false])('retries without summaries while preserving caching=%s', async promptCaching => {
@@ -2277,6 +2323,48 @@ describe('background stream resumption', () => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
     consoleError.mockRestore();
+  });
+
+  it('polls the original run through completion without replaying a prompt or partial output', async () => {
+    retrieveResponseMock.mockResolvedValueOnce({ status: 'queued' })
+      .mockResolvedValueOnce({ status: 'in_progress' })
+      .mockResolvedValueOnce({ ...createCompletedResponse([messageOutput]), status: 'completed' });
+    const onRunStatus = vi.fn();
+    const result = recoverBackgroundResponse('resp-1', DEFAULT_CONFIG, 'key',
+      { ...userMessage, role: 'assistant', content: 'The answer' }, { onRunStatus });
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(onRunStatus.mock.calls).toEqual([['queued'], ['running']]);
+    expect(retrieveResponseMock.mock.calls.map(call => call[0])).toEqual(['resp-1', 'resp-1', 'resp-1']);
+    expect(createResponseMock).not.toHaveBeenCalled();
+    await expect(result).resolves.toMatchObject({ status: 'complete', content: 'The answer is 42.' });
+  });
+
+  it.each([true, false])('only cancels an abandoned poll when cancelOnAbort is %s', async cancel => {
+    const controller = new AbortController();
+    retrieveResponseMock.mockResolvedValue({ status: 'in_progress' });
+    cancelResponseMock.mockResolvedValue({ status: 'cancelled' });
+    const result = recoverBackgroundResponse('resp-1', DEFAULT_CONFIG, 'key', userMessage, {
+      signal: controller.signal, cancelOnAbort: () => cancel
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    controller.abort();
+    await expect(result).rejects.toMatchObject({ name: 'AbortError' });
+    expect(cancelResponseMock).toHaveBeenCalledTimes(cancel ? 1 : 0);
+  });
+
+  it('keeps the answer when a run finishes before cancellation', async () => {
+    cancelResponseMock.mockResolvedValue({ ...createCompletedResponse([messageOutput]), status: 'completed' });
+    await expect(recoverBackgroundResponse('resp-1', DEFAULT_CONFIG, 'key', userMessage, {}, true))
+      .resolves.toMatchObject({ status: 'complete', content: 'The answer is 42.' });
+  });
+
+  it('can cancel a recovered run without a new request or an initial retrieval', async () => {
+    cancelResponseMock.mockResolvedValue({ status: 'cancelled' });
+    await expect(recoverBackgroundResponse('resp-1', DEFAULT_CONFIG, 'key', userMessage, {}, true))
+      .resolves.toEqual({ status: 'stopped' });
+    expect(cancelResponseMock).toHaveBeenCalledWith('resp-1', expect.anything());
+    expect(createResponseMock).not.toHaveBeenCalled();
+    expect(retrieveResponseMock).not.toHaveBeenCalled();
   });
 
   it('resumes a dropped stream after the last received event', async () => {
